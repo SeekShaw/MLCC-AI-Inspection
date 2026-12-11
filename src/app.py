@@ -646,6 +646,8 @@ class MainWindow(QMainWindow):
                                          adv_settings=self._adv_settings)
         # 生产界面「扫码录入」等操作入口接入空闲确认（超时需重新输入密码）
         self.production.idle_confirm_cb = self.confirm_if_idle
+        # 运行日志显隐变化时同步底部「展开/隐藏」按钮文案
+        self.production._log_visibility_cb = self._sync_log_toggle_text
         # 任意料盒/电磁阀达 100% 时由生产界面回调 _on_stop 执行自动停机
         self.production.set_alarm_stop_callback(self._on_stop)
         # 生产界面「设备编码」初始同步自用户中心的设备编码设置
@@ -1831,6 +1833,11 @@ class MainWindow(QMainWindow):
             # 右栏卡片宽度与生产运行界面统计卡片一致（2026-12-10 需求）
             target.set_right_width(getattr(prod, "_stats_col_w", 0) or 0)
             target.adopt_shared_stats(stats_card, log_card)
+            # 2026-12-11：运行日志显隐按界面分别管理——调试界面默认收起
+            set_ctx = getattr(prod, "set_log_context", None)
+            if callable(set_ctx):
+                set_ctx("debug")
+                self._sync_log_toggle_text()
         else:
             # 切回生产界面：先记录显隐（权限可能已隐藏日志卡），换父后再恢复
             states = {id(card): card.isHidden() for card in (stats_card, log_card)}
@@ -1845,6 +1852,11 @@ class MainWindow(QMainWindow):
                 prod._apply_default_layout()   # 恢复生产界面中的绝对布局位置（日志隐藏时统计卡拉长）
             else:
                 prod._apply_default_layout()
+            # 2026-12-11：切回生产界面时恢复该界面自己的日志状态
+            set_ctx = getattr(prod, "set_log_context", None)
+            if callable(set_ctx):
+                set_ctx("prod")
+                self._sync_log_toggle_text()
 
     def _startup_log(self, msg):
         """把『设备启动』链路关键步骤写入 output/startup_diag.log，便于真机复现卡点。
@@ -1912,7 +1924,10 @@ class MainWindow(QMainWindow):
         lbl.setText(f"设备稼动率：{rate:.1f}%")
 
     def set_oee_enabled(self, checked):
-        """高级设置切换「设备稼动率计算」：立即显示/隐藏底部稼动率标签。"""
+        """高级设置切换「设备当前性能计算显示」：立即显示/隐藏底部稼动率标签。
+
+        同时控制「设备详细信息」弹窗里的「设备当前性能」子页（开启后再按用户权限显示）。
+        """
         self._adv_settings["oee"] = bool(checked)
         self.lbl_oee_footer.setVisible(bool(checked))
         self._refresh_oee_footer()
@@ -2267,8 +2282,13 @@ class MainWindow(QMainWindow):
         prod = getattr(self, "production", None)
         if prod is None or not getattr(prod, "panels", None) or len(prod.panels) < 2:
             return
-        info = prod.panels[1]  # 「生产信息」面板
-        info_x = info.x()
+        # 2026-12-11：两种布局方式下顶部按钮位置保持一致 —— 统一按 8 相机布局的
+        # 「生产信息」面板左边缘对齐（不再跟随当前布局的生产信息面板 x）。
+        align_fn = getattr(prod, "header_align_x", None)
+        if callable(align_fn):
+            info_x = int(align_fn())
+        else:
+            info_x = prod.panels[1].x()   # 「生产信息」面板
         if info_x <= 0:
             return
         # header 内容区起点相对 content 左缘还有 16px（content 外边距）+ 16px（header 内边距）

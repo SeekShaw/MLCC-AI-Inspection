@@ -1369,14 +1369,24 @@ class RejectSettingsDialog(QDialog):
         lay.addWidget(box_dbg)
 
         # 默认剔除口设置（含合并进来的「软件脱机/超时剔除口」）
+        # 2026-12-11 需求：左侧为默认剔除口设置（控件宽度自适应调小），
+        # 右侧为「剔除口满料自动换口」（良品 / 不良品两个开关 + 指定换到的剔除口）。
         box4, inner4 = _section_box("默认剔除口设置")
+        cols4 = QHBoxLayout()
+        cols4.setSpacing(18)
+        left4 = QVBoxLayout()
+        left4.setSpacing(8)
+        right4 = QVBoxLayout()
+        right4.setSpacing(8)
+        right4.setAlignment(Qt.AlignmentFlag.AlignTop)   # 右侧内容与左侧首行齐平
+        # —— 左栏：默认剔除口相关设置（控件宽度自适应调小）——
         # 软件脱机/超时剔除口（默认 RST）—— 由独立区块合并而来
         off_row = QHBoxLayout()
         off_row.setSpacing(8)
         off_lbl = QLabel("软件脱机/超时剔除口")
         off_lbl.setStyleSheet(lbl_style)
         self.offline_combo = QComboBox()
-        self.offline_combo.setFixedWidth(140)
+        self.offline_combo.setFixedWidth(110)
         self.offline_combo.setStyleSheet(self._combo_style())
         for key, label in self._offline_ports:
             self.offline_combo.addItem(label, key)
@@ -1385,14 +1395,14 @@ class RejectSettingsDialog(QDialog):
         off_row.addSpacing(8)
         off_row.addWidget(self.offline_combo)
         off_row.addStretch()
-        inner4.addLayout(off_row)
+        left4.addLayout(off_row)
         # 默认未检状态剔除口（可选 OK/NG1/NG2/RST，默认 RST）
         uc_row = QHBoxLayout()
         uc_row.setSpacing(8)
         uc_lbl = QLabel("默认未检状态剔除口")
         uc_lbl.setStyleSheet(lbl_style)
         self.uc_combo = QComboBox()
-        self.uc_combo.setFixedWidth(140)
+        self.uc_combo.setFixedWidth(110)
         self.uc_combo.setStyleSheet(self._combo_style())
         for key, label in self._offline_ports:
             self.uc_combo.addItem(label, key)
@@ -1401,7 +1411,7 @@ class RejectSettingsDialog(QDialog):
         uc_row.addSpacing(8)
         uc_row.addWidget(self.uc_combo)
         uc_row.addStretch()
-        inner4.addLayout(uc_row)
+        left4.addLayout(uc_row)
         # 默认 OK / 待定 / NG 剔除口编号（1-4）
         self._def_port_spins = {}
         for key, label, default in (
@@ -1414,7 +1424,7 @@ class RejectSettingsDialog(QDialog):
             d_lbl = QLabel(label)
             d_lbl.setStyleSheet(lbl_style)
             sp = QSpinBox()
-            sp.setFixedWidth(_SPIN_W)
+            sp.setFixedWidth(110)
             sp.setRange(1, 4)
             sp.setStyleSheet(self._spin_style())
             sp.setValue(default)
@@ -1423,8 +1433,45 @@ class RejectSettingsDialog(QDialog):
             d_row.addSpacing(8)
             d_row.addWidget(sp)
             d_row.addStretch()
-            inner4.addLayout(d_row)
+            left4.addLayout(d_row)
             self._def_port_spins[key] = sp
+        cols4.addLayout(left4)
+        # —— 右栏：剔除口满料自动换口（默认关闭，可指定换到哪个口）——
+        auto_title = QLabel("剔除口满料自动换口")
+        auto_title.setStyleSheet(f"color: {COLORS['accent_orange']}; font-size: 12px;")
+        right4.addWidget(auto_title)
+        self._auto_switch_toggles = {}
+        self._auto_switch_ports = {}
+        for key, label, def_port in (
+            ("ok", "良品剔除满料自动换口", "ng1"),
+            ("ng", "不良品剔除满料自动换口", "rst"),
+        ):
+            a_row = QHBoxLayout()
+            a_row.setSpacing(8)
+            a_lbl = QLabel(label)
+            a_lbl.setStyleSheet(lbl_style)
+            sw = ToggleSwitch(on=False)
+            sw.toggled.connect(self._apply)
+            port_cb = QComboBox()
+            port_cb.setFixedWidth(90)
+            port_cb.setStyleSheet(self._combo_style())
+            for pkey, plabel in self._offline_ports:
+                port_cb.addItem(plabel, pkey)
+            port_cb.setCurrentIndex(max(0, next(
+                (i for i, (k, _l) in enumerate(self._offline_ports) if k == def_port), 1)))
+            port_cb.currentIndexChanged.connect(self._apply)
+            a_row.addWidget(a_lbl)
+            a_row.addSpacing(8)
+            a_row.addWidget(sw)
+            a_row.addSpacing(8)
+            a_row.addWidget(QLabel("换到"))
+            a_row.addWidget(port_cb)
+            a_row.addStretch()
+            right4.addLayout(a_row)
+            self._auto_switch_toggles[key] = sw
+            self._auto_switch_ports[key] = port_cb
+        cols4.addLayout(right4)
+        inner4.addLayout(cols4)
         lay.addWidget(box4)
 
         lay.addWidget(_hint())
@@ -1553,6 +1600,12 @@ class RejectSettingsDialog(QDialog):
         self.pv.dev_cfg["reject"]["default_unchecked_port"] = uc_key if uc_key else "rst"
         for key, sp in self._def_port_spins.items():
             self.pv.dev_cfg["reject"][key] = int(sp.value())
+        # 剔除口满料自动换口（默认关闭）
+        rj0 = self.pv.dev_cfg["reject"]
+        rj0["auto_switch_ok_enabled"] = bool(self._auto_switch_toggles["ok"].is_on())
+        rj0["auto_switch_ok_port"] = self._auto_switch_ports["ok"].currentData() or "ng1"
+        rj0["auto_switch_ng_enabled"] = bool(self._auto_switch_toggles["ng"].is_on())
+        rj0["auto_switch_ng_port"] = self._auto_switch_ports["ng"].currentData() or "rst"
         rj = self.pv.dev_cfg["reject"]
         mode = next(
             (k for k, rb in self._debug_radios.items() if rb.isChecked()), "by_settings")
@@ -1585,6 +1638,17 @@ class RejectSettingsDialog(QDialog):
         self.uc_combo.setCurrentIndex(uc_idx)
         for key, sp in self._def_port_spins.items():
             sp.setValue(int(r.get(key, sp.value())))
+        # 剔除口满料自动换口：回填开关与目标剔除口
+        for key, def_port in (("ok", "ng1"), ("ng", "rst")):
+            sw = self._auto_switch_toggles.get(key)
+            cb = self._auto_switch_ports.get(key)
+            if sw is None or cb is None:
+                continue
+            sw.set_on(bool(r.get(f"auto_switch_{key}_enabled", False)))
+            port = r.get(f"auto_switch_{key}_port", def_port)
+            idx = next((i for i, (k, _l) in enumerate(self._offline_ports) if k == port), -1)
+            if idx >= 0:
+                cb.setCurrentIndex(idx)
         mode = r.get("debug_mode", "by_settings")
         (self._debug_radios.get(mode) or self._debug_radios["by_settings"]).setChecked(True)
         self.debug_filter_recheck.setChecked(bool(r.get("debug_filter_recheck", False)))

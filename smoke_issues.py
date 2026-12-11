@@ -2222,9 +2222,9 @@ _i_oee_lbl = _footer.indexOf(_oee_lbl)
 check(_i_runtime_lbl >= 0 and _i_oee_lbl == _i_runtime_lbl + 1,
       f"稼动率: 显示在「开始运行时间」标签右侧 "
       f"(runtime={_i_runtime_lbl}, oee={_i_oee_lbl})")
-check('("oee", "设备稼动率计算")' in src_nav and '"oee": False' in src_app
+check('("oee", "设备当前性能计算显示")' in src_nav and '"oee": False' in src_app
       and "set_oee_enabled" in src_nav and "_refresh_oee_footer" in src_app,
-      "高级设置: 「设备稼动率计算」开关与底部状态栏联动已接入")
+      "高级设置: 「设备当前性能计算显示」开关与底部状态栏联动已接入")
 import time as _t_oee
 _oee_t0_bak = _mw._oee_start_mono
 _oee_acc_bak = _mw._run_accum_secs
@@ -6947,6 +6947,8 @@ class _PermOwner(_QWidget4):
     device_code = {}
     _live_total = 0
     _playing = False
+    # 高级设置「设备当前性能计算显示」开启（2026-12-11：关闭时不显示性能子页）
+    _adv_settings = {"oee": True}
     def permission_check(self, key):
         return key == "production_report"
 _perm_owner = _PermOwner()
@@ -6959,11 +6961,24 @@ check(set(_dlg._perf_labels.keys()) == {"cpk", "ppm", "fty", "oee"}
 check(all(_dlg._perf_labels[k].text() == v
           for k, v in _dlg._perf_values.items()),
       "设备性能: 停机态显示参考基准值（CPK 1.42 / PPM 238 / FTY 98.2% / OEE 87.4%）")
+# 高级设置「设备当前性能计算显示」关闭 → 不显示「设备当前性能」子页（2026-12-11）
+class _PerfOffOwner(_QWidget4):
+    device_code = {}
+    _live_total = 0
+    _playing = False
+    _adv_settings = {"oee": False}
+    def permission_check(self, key):
+        return True
+_perf_off_owner = _PerfOffOwner()
+_dlg_off = _DDD2(_perf_off_owner, None)
+check(_dlg_off._tabs.count() == 1 and _dlg_off._tabs.tabText(0) == "设备信息",
+      f"设备性能: 「设备当前性能计算显示」关闭时不显示性能子页（实际 {_dlg_off._tabs.count()} 页）")
 # 无权限用户：permission_check 返回 False 时不显示性能页
 class _NoPermOwner(_QWidget4):
     device_code = {}
     _live_total = 0
     _playing = False
+    _adv_settings = {"oee": True}
     def permission_check(self, key):
         return False
 _npo = _NoPermOwner()
@@ -7756,6 +7771,90 @@ check(_loaded_uis["bin_count"] == 5 and _loaded_uis["bin5_name"] == "NG3"
       f"持久化: 料盒数量/料盒名称/布局方式写入 ui_settings.json（实际 {_loaded_uis}）")
 _save_uis({"bin_count": 4, "bin5_name": "NG3", "main_cam_layout": "6相机"})
 _adlg_bin.deleteLater()
+app.processEvents()
+
+# ============ 2026-12-11：满料自动换口 / 设备当前性能 / 顶部按钮 / 日志分界面 / 统计卡紧凑 ============
+# ① 剔除设定：剔除口满料自动换口（良品 / 不良品两个开关 + 指定换到的口），默认关闭
+#    先把持久化配置复位为默认关闭，保证「默认为关」的可重复性
+_pv_rej0 = _mw.production
+_pv_rej0.dev_cfg["reject"]["auto_switch_ok_enabled"] = False
+_pv_rej0.dev_cfg["reject"]["auto_switch_ng_enabled"] = False
+_pv_rej0.save_device_config()
+_rsd_new = _RSD(_mw)
+check(hasattr(_rsd_new, "_auto_switch_toggles")
+      and set(_rsd_new._auto_switch_toggles) == {"ok", "ng"}
+      and not _rsd_new._auto_switch_toggles["ok"].is_on()
+      and not _rsd_new._auto_switch_toggles["ng"].is_on(),
+      "剔除设定: 满料自动换口提供良品/不良品两个开关且默认关闭")
+check(_rsd_new._auto_switch_ports["ok"].count() == 4
+      and _rsd_new._auto_switch_ports["ng"].count() == 4
+      and [_rsd_new._auto_switch_ports["ok"].itemText(i)
+           for i in range(4)] == ["OK", "NG1", "NG2", "RST"],
+      "剔除设定: 两个开关均可指定换到的剔除口（OK/NG1/NG2/RST）")
+check(_rsd_new.offline_combo.width() == 110 and _rsd_new.uc_combo.width() == 110,
+      f"剔除设定: 默认剔除口控件宽度自适应调小（{_rsd_new.offline_combo.width()}px）")
+_rsd_new._auto_switch_toggles["ok"].set_on(True)
+_rsd_new._auto_switch_ports["ok"].setCurrentIndex(2)     # 换到 NG2
+_rsd_new._auto_switch_ports["ng"].setCurrentIndex(3)     # 不良品换到 RST
+_pv_rej = _mw.production            # 剔除设定作用在主窗口的生产界面上
+check(_pv_rej.dev_cfg["reject"].get("auto_switch_ok_enabled") is True
+      and _pv_rej.dev_cfg["reject"].get("auto_switch_ok_port") == "ng2"
+      and _pv_rej.dev_cfg["reject"].get("auto_switch_ng_port") == "rst",
+      f"剔除设定: 满料自动换口设置写入剔除配置"
+      f"（实际 {_pv_rej.dev_cfg['reject'].get('auto_switch_ok_port')}）")
+# 运行逻辑：OK 料盒满料时按设置自动换口
+_pos_before = _pv_rej.dev_cfg["reject"]["ports"]["ok"]["position"]
+check(_pv_rej._auto_switch_port_on_full("OK", "OK 料盒") is True
+      and _pv_rej.dev_cfg["reject"]["ports"]["ok"]["position"]
+      == _pv_rej.dev_cfg["reject"]["ports"]["ng2"]["position"]
+      and _pv_rej.dev_cfg["reject"]["ports"]["ok"]["position"] != _pos_before,
+      "剔除设定: 料盒满料时按设置自动换到指定剔除口")
+# 开关关闭 → 料盒满料不换口
+_rsd_new._auto_switch_toggles["ok"].set_on(False)
+_rsd_new._auto_switch_ports["ok"].setCurrentIndex(1)
+check(_pv_rej.dev_cfg["reject"].get("auto_switch_ok_enabled") is False
+      and _pv_rej._auto_switch_port_on_full("OK", "OK 料盒") is False,
+      "剔除设定: 开关关闭时料盒满料不自动换口")
+_rsd_new.deleteLater()
+app.processEvents()
+# ② 设备当前性能计算显示：默认关闭时「设备详细信息」只有「设备信息」一页
+check(_mw._adv_settings.get("oee") is False,
+      "高级设置: 「设备当前性能计算显示」默认为关")
+# ③ 顶部信息栏按钮位置：两种布局方式保持一致
+_prod_main = _mw.production
+_align_prod = _prod_main.header_align_x()
+_btn_x_prod = _mw.btn_new.x()
+_prod_main.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
+_mw._align_header_buttons()
+app.processEvents()
+_align_8 = _prod_main.header_align_x()
+_btn_x_8 = _mw.btn_new.x()
+_prod_main.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
+_mw._align_header_buttons()
+app.processEvents()
+_btn_x_6 = _mw.btn_new.x()
+check(_align_prod == _align_8 and _btn_x_prod == _btn_x_8 == _btn_x_6,
+      f"顶部信息栏: 6/8 相机布局下按钮图标位置不变"
+      f"（生产 {_btn_x_prod} / 8相机 {_btn_x_8} / 6相机 {_btn_x_6}）")
+# ④ 运行日志显隐按界面分别管理（6 相机布局）
+_prod_main.set_log_context("debug")
+app.processEvents()
+check(_prod_main._log_card_visible is False and _prod_main.panels[4].isHidden(),
+      "运行日志: 6 相机布局下切到调试界面默认收起")
+_prod_main.set_log_context("prod")
+app.processEvents()
+check(_prod_main._log_card_visible is True and not _prod_main.panels[4].isHidden(),
+      "运行日志: 6 相机布局下切回生产界面恢复展开")
+# ⑤ 统计信息卡片：6 相机生产界面紧凑排版（给饼图/柏拉图留高度），调试界面保持两行大字号
+check(_prod_main._stat_ctl_roomy is False and _prod_main.kpi_grid._roomy is False,
+      "统计信息: 6 相机生产界面用紧凑排版（筛选行/KPI 单行），给图表留出高度")
+_prod_main.set_log_context("debug")
+app.processEvents()
+check(_prod_main._stat_ctl_roomy is True and _prod_main.kpi_grid._roomy is True,
+      "统计信息: 调试界面保持两行大字号排版（不变）")
+_prod_main.set_log_context("prod")
 app.processEvents()
 
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============

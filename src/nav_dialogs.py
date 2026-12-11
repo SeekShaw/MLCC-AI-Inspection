@@ -1638,7 +1638,7 @@ class AdvancedSettingsDialog(QDialog):
             ("beep", "启用蜂鸣报警提示"),
             ("auto_clear_confirm", "启动时弹窗确认料盒已清空"),
             ("debug_overlay", "调试界面显示坐标叠加层"),
-            ("oee", "设备稼动率计算"),
+            ("oee", "设备当前性能计算显示"),
         ]:
             sw, _, row = self._make_switch_row(
                 label,
@@ -2072,7 +2072,8 @@ class AdvancedSettingsDialog(QDialog):
         self.app.production.log_operation(
             self.app.current_user["name"], f"高级设置：{key} = {checked}")
         if key == "oee" and hasattr(self.app, "set_oee_enabled"):
-            # 设备稼动率计算：开启即在底部状态栏「开始运行时间」右侧显示，关闭即隐藏
+            # 设备当前性能计算显示：开启即在底部状态栏「开始运行时间」右侧显示稼动率，
+            # 同时「设备详细信息」弹窗按权限显示「设备当前性能」子页；关闭即隐藏
             self.app.set_oee_enabled(bool(checked))
 
     def _on_auto_clear_toggle(self, checked):

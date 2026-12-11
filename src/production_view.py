@@ -3369,18 +3369,25 @@ class DeviceDetailDialog(QDialog):
         self._tabs.addTab(info_page, "设备信息")
 
         # 设备当前性能页（2026-12-10 需求）：CPK / PPM / FTY / OEE 随设备启停实时刷新
+        # 2026-12-11 需求：高级设置「设备当前性能计算显示」关闭时**不显示**该子页；
+        # 开启后再按用户权限（production_report）决定是否显示。
         self._perf_values = {}
         self._perf_labels = {}
         can_perf = False
         owner = parent
-        if owner is not None and hasattr(owner, "permission_check"):
-            try:
-                can_perf = bool(owner.permission_check("production_report"))
-            except Exception:
-                can_perf = False
-        # 无父窗口（独立使用 / 单元测试）时按有权限展示，保证指标可见；
-        # 有父窗口则严格按权限，无权限用户不显示该子页面。
-        if owner is None or can_perf:
+        _adv = getattr(owner, "_adv_settings", None) or {}
+        perf_enabled = bool(_adv.get("oee", False))
+        if perf_enabled:
+            if owner is not None and hasattr(owner, "permission_check"):
+                try:
+                    can_perf = bool(owner.permission_check("production_report"))
+                except Exception:
+                    can_perf = False
+            else:
+                # 无父窗口（独立使用 / 单元测试）时按有权限展示，保证指标可见；
+                # 有父窗口则严格按权限，无权限用户不显示该子页面。
+                can_perf = True
+        if can_perf:
             perf_page = QWidget()
             perf_page.setStyleSheet(f"background-color: {COLORS['bg_dark']};")
             perf_lay = QVBoxLayout(perf_page)
@@ -4177,6 +4184,53 @@ class ProductionView(_ReportExportMixin, QWidget):
         except Exception:
             pass
 
+    def header_align_x(self):
+        """顶部信息栏按钮的对齐基准 x（两种布局方式保持一致）。
+
+        2026-12-11 需求：不论「6相机」还是「8相机」布局，顶部信息栏各按钮图标
+        位置保持不变 —— 这里统一按 8 相机布局（相机整高列 + 右侧信息区）计算
+        「生产信息」面板的左边缘 x，顶部按钮始终与该基准左对齐。
+        """
+        gap = 16
+        rows, cols = CameraGrid.ROWS, CameraGrid.COLS
+        cam_gap = CameraGrid.GAP
+        body_h = self.height() - 2 * FloatPanel.MARGIN
+        camH = (body_h - (rows - 1) * cam_gap) / rows
+        camW = camH * 4 / 3
+        cam_w = int(2 * camW + cam_gap) + 24
+        return cam_w + gap
+
+    def set_log_context(self, context):
+        """运行日志显隐按界面分别管理（2026-12-11 需求）。
+
+        6 相机布局方式下：生产运行界面默认展开（显示在生产信息卡片下方），
+        相机调试界面默认收起；两个界面各管各的，切换界面互不影响。
+        8 相机布局方式沿用同一状态（两界面一致）。
+        统计信息卡片内部排版也按界面切换：调试界面保持「两行大字号」，
+        6 相机的生产界面用紧凑排版，给下方饼图 / 缺陷柏拉图留出更多高度。
+        """
+        self._ui_context = "debug" if str(context) == "debug" else "prod"
+        roomy = (self._ui_context == "debug")
+        self._apply_stat_ctl_layout(roomy)
+        _kg = getattr(self, "kpi_grid", None)
+        if _kg is not None:
+            _kg.set_roomy(roomy)
+        if getattr(self, "_main_layout_mode", "6相机") != "6相机":
+            return
+        want = (self._ui_context != "debug")
+        if bool(getattr(self, "_log_card_visible", False)) == want:
+            return
+        self._log_card_visible = want
+        if len(self.panels) > 4:
+            self.panels[4].setVisible(want)
+        self._apply_default_layout()
+        _cb = getattr(self, "_log_visibility_cb", None)
+        if callable(_cb):
+            try:
+                _cb()
+            except Exception:
+                pass
+
     def apply_ui_settings(self, bin_count=None, bin5_name=None, layout_mode=None):
         """高级设置「系统参数」变更后立即生效：料盒数量 / 第 5 料盒名称 / 主界面布局方式。"""
         if bin_count is not None:
@@ -4236,6 +4290,13 @@ class ProductionView(_ReportExportMixin, QWidget):
         if persist:
             self._save_log_card_visible(self._log_card_visible)
         self._apply_default_layout()
+        # 通知外部（如主窗口底部「展开/隐藏」按钮文案）同步显隐状态
+        _cb = getattr(self, "_log_visibility_cb", None)
+        if callable(_cb):
+            try:
+                _cb()
+            except Exception:
+                pass
 
     def __init__(self, parent=None, user_manager=None, adv_settings=None):
         super().__init__(parent)
@@ -4247,6 +4308,8 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._main_layout_mode = str(self._adv_settings.get("main_cam_layout", "6相机"))
         if self._main_layout_mode not in ("6相机", "8相机"):
             self._main_layout_mode = "6相机"
+        # 当前所在界面（生产 / 调试）：影响运行日志显隐与统计卡内部排版
+        self._ui_context = "prod"
         try:
             self._bin_count_setting = int(self._adv_settings.get("bin_count", 4) or 4)
         except Exception:
@@ -4635,11 +4698,13 @@ class ProductionView(_ReportExportMixin, QWidget):
         # —— 右栏：统计信息（整高）——
         if self.panels[3].parent() is self:
             self.panels[3].setGeometry(left_w + mid_w + gap * 2, y0, right_w, rest_h)
-        # 统计信息卡片在本布局下始终整高 → 沿用「卡片变高时两行大字号」排版
-        self._apply_stat_ctl_layout(True)
+        # 统计信息卡片内部排版：6 相机的生产界面用紧凑排版（筛选行单行、KPI 单行），
+        # 给下方饼图 / 缺陷柏拉图留出更多高度；调试界面保持「两行大字号」
+        roomy = (getattr(self, "_ui_context", "prod") == "debug")
+        self._apply_stat_ctl_layout(roomy)
         _kg = getattr(self, "kpi_grid", None)
         if _kg is not None:
-            _kg.set_roomy(True)
+            _kg.set_roomy(roomy)
         self._stats_card_h = rest_h
         self._log_card_h = log_h
         self.cam_grid.relayout()
@@ -5891,6 +5956,38 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 第 2 页光源状态行同步按新主题重绘
         self._apply_light_style()
 
+    def _auto_switch_port_on_full(self, key, name):
+        """剔除口满料自动换口：按设置把满料料盒切换到指定剔除口，返回是否已换口。
+
+        2026-12-11 需求：「剔除设定 → 剔除口满料自动换口」提供两个开关
+        （良品 / 不良品），默认关闭；开启并指定目标剔除口后，料盒满料时
+        把该料盒的剔除位置切换到目标口，并记录运行日志。
+        """
+        rj = self.dev_cfg.get("reject", {})
+        if key == "OK":
+            if not rj.get("auto_switch_ok_enabled", False):
+                return False
+            target = rj.get("auto_switch_ok_port", "ng1")
+        elif str(key).startswith("NG"):
+            if not rj.get("auto_switch_ng_enabled", False):
+                return False
+            target = rj.get("auto_switch_ng_port", "rst")
+        else:
+            return False
+        ports = rj.get("ports", {})
+        src_key = str(key).lower()
+        tgt_key = str(target).lower()
+        if src_key not in ports or tgt_key not in ports or src_key == tgt_key:
+            return False
+        ports[src_key]["position"] = int(ports[tgt_key].get("position", 0))
+        self.save_device_config()
+        lv = getattr(self, "_log_view", None)
+        if lv is not None and hasattr(lv, "add"):
+            ts = datetime.now().strftime("%H:%M:%S")
+            lv.add(ts, f"【剔除口满料自动换口】{name}已满料，自动切换到 "
+                      f"{str(target).upper()} 剔除口", COLORS["accent_blue"])
+        return True
+
     def _update_bin_life(self, reset=False):
         """料盒满料百分比随运行实时更新（累计件数 / 满料停机阈值）。
 
@@ -5935,6 +6032,15 @@ class ProductionView(_ReportExportMixin, QWidget):
             if now_full != was_full:
                 self._bin_full[key] = now_full
                 self._paint_bin_state(name)
+                if now_full and not reset:
+                    # 2026-12-11 需求：剔除口满料自动换口——按设置把该料盒的剔除
+                    # 位置切换到指定剔除口（视同该料盒被清空，不再触发满料停机）
+                    if self._auto_switch_port_on_full(key, name):
+                        cnt = 0
+                        self._bin_count[key] = 0
+                        self._bin_full[key] = False
+                        self._paint_bin_state(name)
+                        pct = 0.0
             rec = self._status_recs.get(name)
             if rec is not None:
                 self._set_status_pct(rec, pct)
@@ -8173,6 +8279,12 @@ class ProductionView(_ReportExportMixin, QWidget):
                 "default_ok_port": 1,     # 默认 OK 剔除口编号（1-4）
                 "default_pending_port": 4,  # 默认待定剔除口编号（1-4）
                 "default_ng_port": 2,     # 默认 NG 剔除口编号（1-4）
+                # 剔除口满料自动换口（2026-12-11 需求）：默认关闭，开启后按设置
+                # 把满料料盒的剔除位置切换到指定剔除口
+                "auto_switch_ok_enabled": False,   # 良品剔除满料自动换口
+                "auto_switch_ok_port": "ng1",       # 良品换到的剔除口
+                "auto_switch_ng_enabled": False,   # 不良品剔除满料自动换口
+                "auto_switch_ng_port": "rst",       # 不良品换到的剔除口
                 # 「剔除位置调试」：默认按剔除设置剔除；其余 4 项为全踢对应料盒
                 "debug_mode": "by_settings",
                 "debug_filter_recheck": False,  # 附加选项：过滤重检（可不勾选）
