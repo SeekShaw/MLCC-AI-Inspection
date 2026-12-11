@@ -323,6 +323,9 @@ check("sp.tick_live()" in src,
 pv3 = ProductionView(user_manager=None)
 pv3.show()
 app.processEvents()
+check(pv3.stat_mode == "按缺陷项统计" and pv3._chart_view_mode == "detail"
+      and pv3.chart_stack.currentIndex() == 2,
+      "统计信息: 默认以「按缺陷项统计 - 详情」显示")
 check(hasattr(pv3, "_reject_detail_view"),
       "详情: 生产运行界面含剔除详情表 RejectDetailView")
 rows3 = pv3._reject_detail_view._rows
@@ -2576,6 +2579,12 @@ _auto_pos_btns = [b for b in _tsd.findChildren(_QPushButton)
                   if b.text() == "自动获取触发位置"]
 check(len(_auto_pos_btns) == 1,
       f"触发设定: 存在「自动获取触发位置」按钮 (实际 {len(_auto_pos_btns)})")
+check(len(_tsd._cam_names) == 6 and _tsd.width() <= 960,
+      f"触发设定: 仅 6 路相机且窗口宽度按内容自适应收窄 (实际 {_tsd.width()})")
+_tsd_rows = _tsd.findChildren(_QWidget, "paramRow")
+check(_tsd_rows and all(w.width() == _tsd._table_w for w in _tsd_rows),
+      f"触发设定: 参数表每行宽度贴合 6 列，无相机7/8 预留空白 "
+      f"(行宽 {_tsd_rows[0].width() if _tsd_rows else 0} / 期望 {_tsd._table_w})")
 _tsd._on_auto_get_position()
 _cur_pos = _tsd.positions[_tsd._current].value()
 check(_cur_pos == pv.get_current_pulse_position(),
@@ -7513,6 +7522,10 @@ check(_pv7.stat_mode == "按缺陷项统计" and _pv7._chart_view_mode == "detai
       and _pv7.period == "白班"
       and _pv7._stat_filter_products == [{"封装规格": "电容 0402"}],
       "共享统计卡: 筛选/统计方式/饼图详情/时段等操作状态切页后不被重置")
+_pv7.stat_mode_buttons["按缺陷项统计"].click()
+app.processEvents()
+check(_pv7.stat_mode == "按缺陷项统计" and _pv7._chart_view_mode == "detail",
+      "统计切换: 已是「按缺陷项统计 - 详情」时重复点击不再跳回饼图页")
 # 恢复运行日志卡默认收起状态
 _pv7.set_log_card_visible(False, persist=False)
 app.processEvents()

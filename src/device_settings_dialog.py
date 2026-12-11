@@ -17,6 +17,7 @@ from PyQt6.QtCore import Qt
 
 from styles import COLORS
 from components import ToggleSwitch
+from camera_scope import VISIBLE_CAMERA_COUNT
 
 
 # 数值输入框统一宽度，保证对齐美观（与报警设置一致）
@@ -665,9 +666,9 @@ class DeviceSettingsDialog(QDialog):
 
 
 class TriggerSettingsDialog(QDialog):
-    """触发设定：8 相机参数表格 + 当前相机的触发光源 1-18。
+    """触发设定：6 路可见相机参数表格 + 当前相机的触发光源 1-18。
 
-    表格首行为「相机1..相机8」按钮，首列依次为 采图使能 / 多次曝光使能 /
+    表格首行为「相机1..相机6」按钮，首列依次为 采图使能 / 多次曝光使能 /
     触发位置 / 曝光增益 / 曝光时间 / 最小匹配 / 最大匹配；多次曝光使能开启时
     追加 曝光次数 / 曝光延时 两行。点击表头相机按钮会切换下方触发光源区，
     显示该相机已选光源（光源交互逻辑与改造前保持一致）。
@@ -680,11 +681,13 @@ class TriggerSettingsDialog(QDialog):
         self.pv = mw.production
         self.setWindowTitle("触发设定")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        # 表格含 6 个相机列（相机7/相机8 隐藏），需更宽的窗口容纳（不足时可滚动）
-        self.setMinimumSize(820, 560)
-        self.resize(1120, 760)
+        self._cam_names = [f"相机{i}" for i in range(1, VISIBLE_CAMERA_COUNT + 1)]
+        # 2026-12-11：窗口宽度按可见相机列自适应，不再预留相机7/8 的空白区
+        self._table_w = (self._ROW_LABEL_W + len(self._cam_names) * self._CELL_W
+                         + len(self._cam_names) * 6 + 12)
+        self.setMinimumSize(self._table_w + 48, 560)
+        self.resize(self._table_w + 64, 760)
         self.setStyleSheet(f"QDialog {{ background-color: {COLORS['bg_panel']}; }}")
-        self._cam_names = [f"相机{i}" for i in range(1, 7)]
         # 工作副本：编辑先写入 _work，点保存才提交到 dev_cfg
         cfg = self.pv.get_trigger_config()
         self._work = {}
@@ -892,21 +895,22 @@ class TriggerSettingsDialog(QDialog):
         row.addWidget(close)
         lay.addLayout(row)
 
-    # 表格列宽：首列参数名 + 8 个等宽相机列（保证上下对齐）
+    # 表格列宽：首列参数名 + 可见路数的等宽相机列（保证上下对齐、无多余空白）
     _ROW_LABEL_W = 96
     _CELL_W = 112
 
     def _build_param_table(self):
-        """相机参数表格：表头首行为「相机1..相机8」按钮（点击切换下方触发光源），
+        """相机参数表格：表头首行为「相机1..相机6」按钮（点击切换下方触发光源），
         首列依次为 采图使能 / 多次曝光使能 / 触发位置 / 曝光增益 / 曝光时间 /
         最小匹配 / 最大匹配；多次曝光使能开启时在其下方追加 曝光次数 / 曝光延时 两行。
-        每个单元格是对应相机的独立控件，值来自工作副本 _work。"""
+        行宽按可见相机数自适应，右侧不再留出隐藏相机的空白。"""
         box, inner = _section_box("相机参数表（点击表头相机切换下方触发光源）")
         inner.setSpacing(4)
 
         def new_row(label, header=False):
             w = QWidget()
             w.setObjectName("paramRow")
+            w.setFixedWidth(self._table_w)
             bg = COLORS["bg_panel"] if header else COLORS["bg_card"]
             w.setStyleSheet(
                 f"QWidget#paramRow {{ background-color: {bg}; "
@@ -937,7 +941,7 @@ class TriggerSettingsDialog(QDialog):
                 ch.addWidget(widget)
             return holder
 
-        # —— 表头首行：相机1 ~ 相机8（点击后 _select 切换触发光源显示）——
+        # —— 表头首行：相机1 ~ 相机6（点击后 _select 切换触发光源显示）——
         head, hh = new_row("", header=True)
         self._cam_btns = {}
         for name in self._cam_names:
@@ -949,7 +953,6 @@ class TriggerSettingsDialog(QDialog):
             btn.clicked.connect(lambda _, n=name: self._select(n))
             hh.addWidget(btn)
             self._cam_btns[name] = btn
-        hh.addStretch(1)
         inner.addWidget(head)
 
         def switch_row(label, key, slot):
@@ -960,7 +963,6 @@ class TriggerSettingsDialog(QDialog):
                 sw.toggled.connect(slot)
                 h.addWidget(cell(sw, center=True))
                 d[name] = sw
-            h.addStretch(1)
             inner.addWidget(w)
             return w, d
 
@@ -977,7 +979,6 @@ class TriggerSettingsDialog(QDialog):
                 sp.valueChanged.connect(self._sync_work)
                 h.addWidget(cell(sp))
                 d[name] = sp
-            h.addStretch(1)
             inner.addWidget(w)
             return w, d
 

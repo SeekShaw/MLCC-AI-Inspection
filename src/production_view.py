@@ -2397,8 +2397,12 @@ class _ReportExportMixin:
             save_period_times(self.period_times)
         # 冻结统计显示：周期刷新不再改写统计数据，直到切回「当前运行」
         self._stat_frozen = True
-        # 「近7日 / 指定时间段」检索后才有批次、每天良率趋势页
+        # 「近7日 / 指定时间段」检索后才有批次、每天良率趋势页；
+        # 该趋势页固定在「按剔除口统计 - 饼图」下，不受默认缺陷项详情视图影响。
         self._yield_trend_period = period if period in _SEARCH_YIELD_TRENDS else None
+        if self._yield_trend_period is not None:
+            self._set_stat_mode("按剔除口统计")
+            self._set_chart_view("pie")
         self._set_period(period)
         # 进入「返回」模式：按钮变「返回」，再次点击恢复默认统计状态
         if getattr(self, "_mirror_owner", None) is not None:
@@ -2443,7 +2447,7 @@ class StatsPanel(_ReportExportMixin, QFrame):
         self._live_good = 0.0
         self._live_bad = 0.0
         self.period_times = period_times or load_period_times()
-        self.stat_mode = "按剔除口统计"
+        self.stat_mode = "按缺陷项统计"
         self.stat_datasets = {}
         self._period_yield = ""
         # 镜像模式：调试界面在生产运行态下复用生产运行界面的实时统计（单一数据源），
@@ -2519,8 +2523,8 @@ class StatsPanel(_ReportExportMixin, QFrame):
         # 环形图 + 图例 + 按相机 / 按缺陷项统计视图
         self.stat_datasets = {m: [tuple(x) for x in PERIOD_DATA[self.period]["donut"][m]]
                               for m in PERIOD_DATA[self.period]["donut"]}
-        # 饼图 / 详情 视图模式（与生产运行界面一致：默认饼图）
-        self._chart_view_mode = "pie"
+        # 饼图 / 详情 视图模式（2026-12-11：默认「按缺陷项统计 - 详情」）
+        self._chart_view_mode = "detail"
         data = self.stat_datasets[self.stat_mode]
         self.chart_stack = QStackedWidget()
 
@@ -2585,8 +2589,9 @@ class StatsPanel(_ReportExportMixin, QFrame):
             camera_defects_data=PERIOD_DATA[self.period]["camera_defects"])
         self.chart_stack.addWidget(self.defect_stats_view)
 
-        # 默认显示饼图，并初始化详情表
-        self._set_chart_view("pie")
+        # 2026-12-11：默认显示「按缺陷项统计 - 详情」，并初始化详情表
+        self.chart_stack.setCurrentIndex(2)
+        self._set_chart_view("detail")
 
         # 速度指标（同一行显示，颜色区分）
         srow = QHBoxLayout()
@@ -2743,9 +2748,10 @@ class StatsPanel(_ReportExportMixin, QFrame):
                 f"font-size: 12px; padding: 2px 12px;")
 
     def _set_stat_mode(self, mode):
+        prev_mode = self.stat_mode
         self.stat_mode = mode
         # 按缺陷项统计 -> 第 2 页（缺陷项 × 相机 矩阵，含饼图/详情切换）
-        # 按剔除口统计（默认）-> 第 0 页（环形图 / 详情 可切换容器）
+        # 按剔除口统计 -> 第 0 页（环形图 / 详情 可切换容器）
         if mode == "按缺陷项统计":
             self.chart_stack.setCurrentIndex(2)
             show_toggle = True
@@ -2753,7 +2759,7 @@ class StatsPanel(_ReportExportMixin, QFrame):
             # 默认「按剔除口统计」：刷新环形图与图例，并回到饼图视图
             self.chart_stack.setCurrentIndex(0)
             show_toggle = True
-            if mode == "按剔除口统计":
+            if mode == "按剔除口统计" and mode != prev_mode:
                 self._set_chart_view("pie")
             data = self.stat_datasets[mode]
             self.donut_chart.data = data
@@ -2763,9 +2769,10 @@ class StatsPanel(_ReportExportMixin, QFrame):
         # 饼图/详情 切换按钮在两种统计方式下均可见
         self._btn_pie.setVisible(show_toggle)
         self._btn_detail.setVisible(show_toggle)
-        # 进入「按缺陷项统计」时，默认回到饼图视图
-        if show_toggle and mode != "按剔除口统计":
-            self._set_chart_view("pie")
+        # 2026-12-11：切到「按缺陷项统计」默认进详情；重复点击当前模式保留现有视图，
+        # 不再把「按缺陷项统计 - 详情」强制拉回饼图页。
+        if show_toggle and mode != "按剔除口统计" and mode != prev_mode:
+            self._set_chart_view("detail")
         for name, btn in self.stat_mode_buttons.items():
             self._style_mode_button(btn, name == mode)
         # 批次/每天良率翻页控件仅在「按剔除口统计 - 饼图」下显示
@@ -6717,8 +6724,8 @@ class ProductionView(_ReportExportMixin, QWidget):
 
         # 环形图 + 图例（图例置于右侧，按 4 行放置）
         # 三种统计方式的数据集：切换后饼图与图例联动更新
-        self.stat_mode = "按剔除口统计"
-        self._chart_view_mode = "pie"
+        self.stat_mode = "按缺陷项统计"
+        self._chart_view_mode = "detail"
         self.stat_datasets = {m: [tuple(x) for x in PERIOD_DATA[self.period]["donut"][m]]
                               for m in PERIOD_DATA[self.period]["donut"]}
         # 保存示例数据快照，供「统计清零」后恢复
@@ -6789,8 +6796,9 @@ class ProductionView(_ReportExportMixin, QWidget):
             camera_defects_data=PERIOD_DATA[self.period]["camera_defects"])
         self.chart_stack.addWidget(self.defect_stats_view)
 
-        # 默认显示饼图，并初始化详情表
-        self._set_chart_view("pie")
+        # 2026-12-11：默认显示「按缺陷项统计 - 详情」，并初始化详情表
+        self.chart_stack.setCurrentIndex(2)
+        self._set_chart_view("detail")
 
         # 速度指标（同一行显示，颜色区分）：置于环状饼图上方（与调试界面 StatsPanel 一致）
         srow = QHBoxLayout()
@@ -6972,9 +6980,10 @@ class ProductionView(_ReportExportMixin, QWidget):
                     self._refresh_reject_detail()
 
     def _set_stat_mode(self, mode):
+        prev_mode = self.stat_mode
         self.stat_mode = mode
         # 按缺陷项统计 -> 第 2 页（缺陷项 × 相机 矩阵，含饼图/详情切换）
-        # 按剔除口统计（默认）-> 第 0 页（环形图 / 详情 可切换容器）
+        # 按剔除口统计 -> 第 0 页（环形图 / 详情 可切换容器）
         if mode == "按缺陷项统计":
             self.chart_stack.setCurrentIndex(2)
             show_toggle = True
@@ -6982,7 +6991,7 @@ class ProductionView(_ReportExportMixin, QWidget):
             # 默认「按剔除口统计」：刷新环形图与图例，并回到饼图视图
             self.chart_stack.setCurrentIndex(0)
             show_toggle = True
-            if mode == "按剔除口统计":
+            if mode == "按剔除口统计" and mode != prev_mode:
                 self._set_chart_view("pie")
             data = self.stat_datasets[mode]
             self.donut_chart.data = data
@@ -6992,9 +7001,10 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 饼图/详情 切换按钮在两种统计方式下均可见
         self._btn_pie.setVisible(show_toggle)
         self._btn_detail.setVisible(show_toggle)
-        # 进入「按缺陷项统计」时，默认回到饼图视图
-        if show_toggle and mode != "按剔除口统计":
-            self._set_chart_view("pie")
+        # 2026-12-11：切到「按缺陷项统计」默认进详情；重复点击当前模式保留现有视图，
+        # 不再把「按缺陷项统计 - 详情」强制拉回饼图页。
+        if show_toggle and mode != "按剔除口统计" and mode != prev_mode:
+            self._set_chart_view("detail")
         for name, btn in self.stat_mode_buttons.items():
             self._style_mode_button(btn, name == mode)
         # 批次/每天良率翻页控件仅在「按剔除口统计 - 饼图」下显示
