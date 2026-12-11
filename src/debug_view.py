@@ -30,6 +30,8 @@ from production_view import (
     StatsPanel, _make_user_frames, _load_camera_frames, _camera_frame_dir,
     CAMERA_NAMES,
 )
+from camera_scope import visible_stations as _visible_stations, \
+    VISIBLE_CAMERA_COUNT as _VISIBLE_CAM_COUNT
 from dimension_sync import BRIDGE
 
 
@@ -868,7 +870,9 @@ class TargetLocationContent(QWidget):
         # 所属相机画布：行首眼睛按钮逐项控制该画布上计算元素的显示 / 隐藏
         self._camera_preview = camera_preview
         # 其它工位相机：用于「共享模板 / 共享模型」下拉选项的候选
-        self._other_cameras = [c for c in CAMERA_NAMES if c != camera_name]
+        # 相机7/相机8 隐藏：共享模板/模型下拉里不再出现这两路
+        self._other_cameras = [c for c in _visible_stations(CAMERA_NAMES)
+                               if c != camera_name]
         self._model_path = ""
         self._model_name = ""
         self._last_dir = self._default_model_dir()
@@ -1246,10 +1250,10 @@ class TargetLocationContent(QWidget):
             QTabBar::tab {{
                 background-color: {COLORS['bg_panel']};
                 color: {COLORS['text_secondary']};
-                padding: 6px 16px;
+                padding: 6px 7px;
                 border-top-left-radius: 6px;
                 border-top-right-radius: 6px;
-                font-size: 12px;
+                font-size: 11px;
             }}
             QTabBar::tab:selected {{
                 background-color: {COLORS['accent_orange']};
@@ -2929,9 +2933,10 @@ class SyncSchemeDialog(QDialog):
         line.setStyleSheet(f"color:{COLORS['border']};")
         v.addWidget(line)
 
-        names = list(CAMERA_NAMES)
+        # 相机7/相机8 隐藏：同步目标候选里不再出现这两路（工位名按顺序取前 6 个）
+        names = _visible_stations(CAMERA_NAMES)
         for name in (candidates or []):
-            if name not in names:
+            if name not in names and name not in CAMERA_NAMES[_VISIBLE_CAM_COUNT:]:
                 names.append(name)
         self._checks = []          # 7 个可选工位＝同步目标候选
         self._station_checks = []  # 8 行（含当前工位禁用行），按 CAMERA_NAMES 顺序
@@ -3727,18 +3732,30 @@ class DebugView(QWidget):
         # 工具箱可折叠 / 画布可缩放+自动布局 / 「⛶ 放大编辑」弹出大窗口（同一数据模型实时同步）。
         from flow_design import FlowDesignPage, _make_icon
         self._flow_page = FlowDesignPage(run_log=self._run_log,
-                                         camera_names=CAMERA_NAMES,
+                                         camera_names=_visible_stations(CAMERA_NAMES),
                                          current_camera=self.camera_name,
                                          image_display_cb=self.show_flow_image)
 
         tabs = QTabWidget()
         self._target_tabs = tabs
+        # 2026-12-10 需求（二次修订）：页签恢复**完整名称**（用户要求页名称显示完整）。
+        # 为避免再次出现「页签被挤出可视区」，页签栏宽度不再参与卡片最小宽度计算
+        # （水平方向 Ignored）：窗口变窄时优先保证左侧相机画布与 R/G/B 通道位置不变，
+        # 由右侧卡片让出宽度；页签栏确实放不下（更窄的窗口）时才由滚动箭头兜底。
         tabs.addTab(self._flow_page, "检测流程设计")
         tabs.addTab(target._tab1, "产品目标搜索")
         tabs.addTab(target._tab2, "2. 计算元素精确查找")
         # 「图像效果调节」：与上面两个子页面同级（第三个标签页）
         eff_tab = self._build_effect_tab()
         tabs.addTab(eff_tab, "3. 图像效果调节")
+        for _i, _tip in enumerate(("检测流程设计", "产品目标搜索",
+                                   "2. 计算元素精确查找", "3. 图像效果调节")):
+            tabs.setTabToolTip(_i, _tip)
+        _tbar = tabs.tabBar()
+        _tbar.setExpanding(False)          # 按文字实际宽度排布，不强行均分导致省略号
+        _tbar.setUsesScrollButtons(True)   # 放不下时才出现滚动箭头（不静默裁掉页签）
+        _tbar.setElideMode(Qt.TextElideMode.ElideNone)
+        tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         TargetLocationContent.style_tab_widget(tabs)
 
         signal_card.layout.addWidget(tabs, 1)
@@ -4188,6 +4205,7 @@ class DebugView(QWidget):
         # 保证调试界面与生产运行界面的生产信息（KPI/环形图/按相机/按缺陷项/详情）始终一致。
         right = QVBoxLayout()
         right.setSpacing(16)
+        self._right_layout = right   # 共享统计卡片的挂载点（由 MainWindow 切换页面时移入）
 
         # 生产统计与检测结果：镜像生产运行界面（首次创建即同步一次快照，
         # 之后由播放节拍持续刷新），调试界面无需独立维护示例数据。
@@ -4207,16 +4225,31 @@ class DebugView(QWidget):
             f"color: {COLORS['accent_yellow']}; font-size: 12px; font-weight: bold;")
         self.stats_card.header.add_after_title(self._rt_rechk_label)
         right.addWidget(self.stats_card, 2)
+        # 2026-12-10 需求：调试界面不再显示独立的镜像统计卡片——生产界面与各相机调试
+        # 界面改用**同一张**「统计信息」卡片（由 MainWindow.switch_page 移入本页右栏），
+        # 保证统计数值同源、筛选/排序/展开/配置等操作状态切页后不被重置。
+        # 本卡片保留为兼容占位（镜像数据仍可供测试/内部引用）但始终隐藏。
+        self.stats_card.setVisible(False)
 
-        # 运行日志：始终在调试界面显示，记录本界面及生产运行界面的操作与状态。
+        # 运行日志：本界面产生的日志仍写入该视图（作为日志汇，随后转发到生产界面的
+        # 运行日志视图），但**不再直接显示**——2026-12-10 需求（二次修订）：运行日志
+        # 卡片与「统计信息」一样，改为生产运行界面与相机调试界面共用同一张卡片
+        # （由 MainWindow.switch_page 移入本页右栏，位于统计卡下方）。
         self._run_log.setMinimumSize(360, 200)
         right.addWidget(self._run_log, 1)
+        self._run_log.setVisible(False)
 
         # 两栏布局：主体(画布+产品定位搜索设置等高 / 检测项列表) | 生产统计+运行日志（整高）
         # 说明：「产品定位及区域分割」「计算元素精确查找」已并入上方「产品定位搜索设置」卡片，
         # 不再作为独立显示区域，故此处不再单独挂载。
-        layout.addLayout(body, 4)
-        layout.addLayout(right, 2)
+        # 2026-12-10 需求：右栏（统计信息 + 运行日志）宽度与生产运行界面保持一致，
+        # 由 MainWindow 切页 / 窗口尺寸变化时调用 set_right_width() 固定，左栏自动让位。
+        self._right_host = QWidget()
+        self._right_host.setObjectName("debugRightHost")
+        right.setContentsMargins(0, 0, 0, 0)
+        self._right_host.setLayout(right)
+        layout.addLayout(body, 1)
+        layout.addWidget(self._right_host, 0)
 
         # 列头字体 10px：必须在 init_ui 全部构建完成后设置。
         # 实测若在表格构建中途 setFont，会被后续 StatsPanel/FloatPanel 等
@@ -4738,14 +4771,18 @@ class DebugView(QWidget):
                         cache[key] = converted
 
     def _sync_log_mirror(self):
-        """把本调试界面的运行日志注册为生产运行界面运行日志的镜像，
-        使运行日志在调试界面也能实时刷新显示（生产界面为唯一数据源）。"""
+        """把本调试界面的运行日志并入生产运行界面的运行日志（单一数据源）。
+
+        2026-12-10 需求（二次修订）：运行日志卡片改为两界面共用同一实例，界面上显示的
+        是生产界面的 ``_log_view``。因此改为「本页日志 → 生产日志视图」单向转发：
+        调试界面的操作记录会出现在共用卡片里，本页 ``_run_log`` 仅作为写入汇不再显示。
+        """
         prod = getattr(self.main_window, "production", None)
         if prod is None:
             return
         lv = getattr(prod, "_log_view", None)
-        if lv is not None and hasattr(lv, "register_mirror"):
-            lv.register_mirror(self._run_log)
+        if lv is not None and hasattr(self._run_log, "register_mirror"):
+            self._run_log.register_mirror(lv)
 
     def _setup_stat_mirror(self):
         """把调试界面的「生产统计与检测结果」面板接入生产运行界面（单一数据源）：
@@ -4772,6 +4809,114 @@ class DebugView(QWidget):
         except Exception:
             # 初始化渲染失败不应阻断调试界面其余功能（如相机画布/运行日志）
             pass
+
+    def set_right_width(self, width):
+        """固定右栏（统计信息 + 运行日志）的显示宽度（2026-12-10 需求）。
+
+        宽度取生产运行界面统计卡片的实际宽度，保证两界面切换时卡片宽度一致；
+        左栏（相机画布 / 检测项表格 / 图像效果调节）随之自适应。
+        """
+        try:
+            w = int(width)
+        except (TypeError, ValueError):
+            return
+        host = getattr(self, "_right_host", None)
+        if host is not None and w > 0:
+            host.setFixedWidth(w)
+
+    def set_right_height(self, height=None):
+        """固定共享统计卡 / 运行日志卡的高度，与生产界面完全一致（2026-12-10 需求）。
+
+        生产界面按「统计卡 = H×68%、两卡间隙 16px、日志卡 = 其余高度」分配右列；
+        调试界面此前用 2:1 的布局伸缩比例，导致同一张卡片在两界面高度不同。
+        这里用同一组常量（``ProductionView.STATS_RATIO`` / ``RIGHT_GAP``）按本页
+        高度算出两个高度并固定，切回生产界面时恢复原来的最小/最大高度限制。
+        """
+        host = getattr(self, "_right_host", None)
+        prod = getattr(self.main_window, "production", None)
+        panels = getattr(prod, "panels", None) or []
+        if host is None or len(panels) < 5:
+            return
+        try:
+            h = int(height if height else self.height())
+        except (TypeError, ValueError):
+            return
+        if h <= 0:
+            return
+        ratio = float(getattr(prod, "STATS_RATIO", 0.68))
+        gap = int(getattr(prod, "RIGHT_GAP", 16))
+        # 运行日志卡被隐藏（用户收起 / 无 log_manage 权限）时统计卡占满整列
+        log_visible = not panels[4].isHidden()
+        stats_h = int(h * ratio) if log_visible else h
+        log_h = max(1, h - stats_h - gap) if log_visible else 1
+        for card, ch in ((panels[3], stats_h), (panels[4], log_h)):
+            if not hasattr(card, "_shared_orig_height"):
+                card._shared_orig_height = (card.minimumHeight(),
+                                            card.maximumHeight())
+            card.setFixedHeight(ch)
+
+    @staticmethod
+    def _restore_shared_heights(*cards):
+        """恢复共享卡片被固定高度前的最小/最大高度（交还生产界面绝对布局）。"""
+        for card in cards:
+            if card is None or not hasattr(card, "_shared_orig_height"):
+                continue
+            mn, mx = card._shared_orig_height
+            card.setMinimumHeight(mn)
+            card.setMaximumHeight(mx)
+            del card._shared_orig_height
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 窗口尺寸变化时，让共享卡片高度继续与生产界面一致（仅在本页持有卡片时）
+        host = getattr(self, "_right_host", None)
+        prod = getattr(self.main_window, "production", None)
+        panels = getattr(prod, "panels", None) or []
+        if host is not None and len(panels) >= 5 and panels[3].parent() is host:
+            self.set_right_height()
+
+    def _adopt_right_card(self, lay, index, card, stretch):
+        """把共享卡片插入右栏指定位置，并保持它原有的显隐状态（2026-12-10 需求）。
+
+        Qt 在控件换父时会先隐藏它；这里记录插入前的显隐（权限可能已把卡片隐藏，
+        例如无 ``log_manage`` 时运行日志卡），插入后恢复，避免越权显示。
+        """
+        if card is None or lay is None:
+            return
+        was_hidden = card.isHidden()
+        if lay.indexOf(card) < 0:
+            lay.insertWidget(index, card, stretch)
+        if card.isHidden() != was_hidden:
+            card.setVisible(not was_hidden)
+
+    def adopt_shared_stats(self, card, log_card=None):
+        """接收生产界面的共享「统计信息」/「运行日志」卡片（2026-12-10 需求）。
+
+        调试界面不再维护自己的统计卡与日志卡，改为把生产界面的同一张卡片放进本页
+        右栏（统计信息在上、运行日志在下）；因为始终是同一个控件实例，筛选、排序、
+        展开、配置、冻结/清除/导出等操作状态在「生产界面 ↔ 相机调试界面」切换后
+        保持原样，日志内容也始终同源。
+        """
+        if getattr(self, "stats_card", None) is not None:
+            self.stats_card.setVisible(False)
+        lay = getattr(self, "_right_layout", None)
+        if lay is None:
+            return
+        self._adopt_right_card(lay, 0, card, 2)
+        self._adopt_right_card(lay, 1, log_card, 1)
+        # 高度与生产界面严格一致（统计 68% / 间隙 16 / 日志其余）
+        self.set_right_height()
+
+    def release_shared_stats(self, card, log_card=None):
+        """把共享统计卡 / 运行日志卡从本页右栏移除（交给生产界面或其它调试页接管）。"""
+        lay = getattr(self, "_right_layout", None)
+        if lay is None:
+            return
+        for _c in (card, log_card):
+            if _c is not None and lay.indexOf(_c) >= 0:
+                lay.removeWidget(_c)
+        # 恢复原高度限制，避免固定高度影响生产界面的绝对布局
+        self._restore_shared_heights(card, log_card)
 
     def _open_log_manager(self):
         """调试界面运行日志「日志详情」：打开与左侧导航「日志管理」窗口内容完全一致的日志窗口。
@@ -4913,7 +5058,9 @@ class DebugView(QWidget):
         # 增量刷新（S-4.293/S-4.294 图例/子视图复用单元格），每拍渲染无感知；生产运行界面
         # 本身即每拍刷新，调试界面应保持同一频率（同一份数据，速度理应一致）。
         sp = getattr(self, "stats_panel", None)
-        if sp is not None:
+        # 2026-12-10 需求：统计卡片改为两界面共用生产界面的同一张卡，本页的镜像卡片
+        # 已隐藏，隐藏时不再逐拍拉取快照，避免 6 个调试页空转刷新（CPU 浪费）。
+        if sp is not None and not self.stats_card.isHidden():
             sp.tick_live()
             # 同步刷新调试界面「统计信息」卡片标题栏的实时重检率标签
             # （数值来自生产运行界面的滚动窗口计算，与主界面严格一致）
@@ -6165,9 +6312,12 @@ class DebugView(QWidget):
             _pk = btn.property("perm_key")
             if _pk:
                 bind(btn, _pk)
-        # 右侧内容：统计信息 / 运行日志分别对应报表与日志权限
+        # 右侧内容：共享的「统计信息」卡片按报表权限、共享的「运行日志」卡片按日志权限
+        # 显隐（由生产界面卡片承担）；调试界面自带的镜像卡片/日志视图始终隐藏
+        # （2026-12-10 需求：两界面共用同一实例）。
         bind(getattr(self, "stats_card", None), "production_report")
-        bind(getattr(self, "_run_log", None), "log_manage")
+        if getattr(self, "_run_log", None) is not None:
+            self._run_log.setVisible(False)
         # 相机标定入口（画布右下角「标定」按钮）
         bind(getattr(self, "_calib_btn", None), "camera_calibration")
         # 目标设置 4 个页签各自独立授权（顺序见 TARGET_TAB_PERMISSIONS）

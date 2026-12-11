@@ -7,7 +7,10 @@
 import json
 import os
 
-CAM_NAMES = [f"相机{i}" for i in range(1, 9)]
+# 相机7/相机8 隐藏（2026-12-10 需求）：模拟生产配置只保留前 6 路
+from camera_scope import VISIBLE_CAMERAS
+
+CAM_NAMES = list(VISIBLE_CAMERAS)
 CFG_NAME = "simulate_production_config.json"
 
 

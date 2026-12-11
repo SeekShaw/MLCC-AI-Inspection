@@ -13,11 +13,11 @@ from PyQt6.QtWidgets import (
     QProgressBar, QListWidget, QListWidgetItem, QLineEdit,
     QTableWidget, QTableWidgetItem, QTabWidget, QSplitter, QAbstractItemView,
     QHeaderView, QComboBox, QGridLayout, QFrame, QScrollArea, QSpinBox, QCheckBox,
-    QListView, QFileDialog, QMessageBox,
+    QListView, QFileDialog, QMessageBox, QSizePolicy,
 )
 from PyQt6.QtGui import (QPainter, QColor, QStandardItem, QStandardItemModel,
                          QFont, QFontMetrics, QIcon, QPixmap, QPen)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QEvent, QPoint
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QEvent, QPoint, QRect
 
 import styles
 from styles import COLORS
@@ -471,7 +471,8 @@ class JogDebugDialog(QDialog):
     """
 
     # 拍照工位：工位名 → 触发设定里的相机键；剔除工位：工位名 → 剔除口键
-    CAM_STATIONS = [(f"拍照工位{i}", f"相机{i}") for i in range(1, 9)]
+    # 相机7/相机8 隐藏：拍照工位只保留前 6 路
+    CAM_STATIONS = [(f"拍照工位{i}", f"相机{i}") for i in range(1, 7)]
     REJECT_STATIONS = [("OK剔除口", "ok"), ("NG1剔除口", "ng1"),
                        ("NG2剔除口", "ng2"), ("RST剔除口", "rst")]
 
@@ -852,9 +853,12 @@ class ImageSaveDialog(QDialog):
         _row = _field_row("相机工位")
         try:
             from production_view import CAMERA_NAMES as _cam_names
-            self._cam_names = list(_cam_names)
+            from camera_scope import visible_stations
+            # 相机7/相机8 隐藏：保存策略的相机工位复选框只列前 6 路
+            # （工位名是「上表面/下表面…」，按顺序截取前 6 个）
+            self._cam_names = visible_stations(_cam_names)
         except Exception:
-            self._cam_names = [f"工位{i + 1}" for i in range(8)]
+            self._cam_names = [f"工位{i + 1}" for i in range(6)]
         _cb_style = (
             f"QCheckBox {{ color: {COLORS['text_primary']}; font-size: 13px; "
             f"spacing: 6px; }}"
@@ -2060,3 +2064,868 @@ class PlaceholderDialog(QDialog):
             f"padding: 6px 14px; font-size: 13px;")
         ok.clicked.connect(self.accept)
         lay.addWidget(ok, alignment=Qt.AlignmentFlag.AlignCenter)
+
+
+# ---------------------------------------------------------------------------
+# 新手引导（2026-12-10 需求；原名「软件使用入门学习」，V3.8.5.46 改名）
+# 每步为 (标题, 正文, 模拟点击按钮)；第三项非空表示本步要求用户「模拟点击」
+# 对应按钮后才能进入下一步（模拟点击不会真的触发软件功能）。
+# ---------------------------------------------------------------------------
+ONBOARD_STEPS = [
+    {
+        "title": "第一步：熟悉软件界面布局",
+        "body": "请依次点击橙色高亮框，认识主界面的七个区域：顶部信息栏、左侧导航栏、"
+                "底部信息栏、生产画面区、设备运行信息、生产统计信息、运行日志区。"
+                "全部点亮后即可点「下一步」。",
+        "actions": [
+            ("顶部信息栏", "top_bar", "click"),
+            ("左侧导航栏", "nav_bar", "click"),
+            ("底部信息栏", "footer", "click"),
+            ("生产画面区", "cam_area", "click"),
+            ("设备运行信息", "device_info", "click"),
+            ("生产统计信息", "stats_card", "click"),
+            ("运行日志区", "log_card", "click"),
+        ],
+    },
+    {
+        "title": "第二步：生产产品规格选择",
+        "body": "先点击「管理产品」打开产品管理窗口，再点列表中的一行选中产品，"
+                "最后点「切换产品」完成换型（窗口会正常关闭）。",
+        "actions": [
+            ("管理产品", "btn_manage", "real"),
+            ("产品列表中的一行", "manage_row", "real"),
+            ("切换产品", "manage_switch", "real"),
+        ],
+    },
+    {
+        "title": "第三步：录入料号、批号信息",
+        "body": "先点击「扫码录入」，再依次在「料号」「批号」输入框内键入内容，"
+                "每次输入后按回车完成（练习输入，不会真正保存）。",
+        "actions": [
+            ("扫码录入", "scan_btn", "click"),
+            ("料号输入框", "pn_edit", "input"),
+            ("批号输入框", "lot_edit", "input"),
+        ],
+    },
+    {
+        "title": "第四步：设置检测内容",
+        "body": "点击左侧「上表面」（相机1）进入该相机调试界面，依次在「标称值」「规格上限」"
+                "「规格下限」中键入数值（练习输入，不会生效），最后点左侧「生产运行」返回。",
+        "actions": [
+            ("相机1（上表面）", "nav_cam1", "real"),
+            ("标称值", "cell_nominal", "input"),
+            ("规格上限", "cell_upper", "input"),
+            ("规格下限", "cell_lower", "input"),
+            ("生产运行", "nav_production", "real"),
+        ],
+    },
+    {
+        "title": "第五步：设备检测启动",
+        "body": "点击「设备启动」开始检测，再点击「设备停止」结束检测"
+                "（练习点击，不会真正启停设备）。",
+        "actions": [
+            ("设备启动", "btn_start", "click"),
+            ("设备停止", "btn_stop", "click"),
+        ],
+    },
+    {
+        "title": "第六步：生产信息查看与追溯",
+        "body": "在「统计信息」卡片上依次点击：按剔除口统计、按缺陷项统计、饼图、详情、"
+                "检索、导出（练习点击，不会真正统计或导出）。",
+        "actions": [
+            ("统计信息卡片", "stats_card", "click"),
+            ("按剔除口统计", "stat_reject", "click"),
+            ("按缺陷项统计", "stat_defect", "click"),
+            ("饼图", "btn_pie", "click"),
+            ("详情", "btn_detail", "click"),
+            ("检索", "btn_search", "click"),
+            ("导出", "btn_export", "click"),
+        ],
+    },
+    {
+        "title": "第七步：运行及操作日志查询",
+        "body": "先点底部「运行日志」切换按钮展开日志卡片，再依次点击：日志详情、导出、"
+                "清除、冻结（练习点击，不会真正导出或清空日志）。",
+        "actions": [
+            ("展开运行日志", "btn_log_toggle", "real"),
+            ("运行日志卡片", "log_card", "click"),
+            ("日志详情", "log_detail", "click"),
+            ("导出", "log_export", "click"),
+            ("清除", "log_clear", "click"),
+            ("冻结", "log_freeze", "click"),
+        ],
+    },
+    {
+        "title": "第八步：AI 模型训练迭代",
+        "body": "点击顶部信息栏的「模型训练助手」按钮，了解模型训练与迭代入口"
+                "（练习点击，不会启动训练）。",
+        "actions": [
+            ("模型训练助手", "btn_model_training", "click"),
+        ],
+    },
+    {
+        "title": "第九步：图像显示与查看",
+        "body": "先点底部「显示所有图像」下拉，再点生产画面区相机上方的图像源下拉，"
+                "最后点「缺陷图查看」（练习点击，不会真正切换或打开窗口）。",
+        "actions": [
+            ("显示图像下拉", "img_filter", "click"),
+            ("图像源下拉", "cam_source", "click"),
+            ("缺陷图查看", "defect_view", "click"),
+        ],
+    },
+    {
+        "title": "第十步：数据保存",
+        "body": "点击左侧导航栏的「图片保存」，了解图像保存策略配置入口"
+                "（练习点击，不会真正打开窗口）。",
+        "actions": [
+            ("图片保存", "nav_image_save", "click"),
+        ],
+    },
+    {
+        "title": "第十一步：设备维护与保养",
+        "body": "点击「玻璃清洁」按钮，了解玻璃盘清洁与计数维护"
+                "（练习点击，不会真正触发清洁）。完成后点「完成」结束新手引导。",
+        "actions": [
+            ("玻璃清洁", "glass_clean", "click"),
+        ],
+    },
+]
+
+
+class OnboardSpotlight(QWidget):
+    """新手引导「真实位置」高亮框（2026-12-10 需求⑧）。
+
+    在目标控件（或目标区域）的屏幕位置绘制橙色高亮框，并按 200ms 周期跟随
+    目标移动/显隐；用户点击框内即视为完成本步动作（默认只记录完成状态，
+    不会真的触发目标按钮的功能）。
+
+    目标可以是：
+    - 控件（QWidget）：框住控件自身矩形；
+    - 解析函数（callable）：每次刷新时调用，返回全局坐标 QRect（用于表格行/单元格）。
+    输入类动作（text_mode=True）时，点击框内会聚焦本框，接收键盘输入并按回车完成，
+    输入内容只显示在框内，不会写入真实控件。
+    """
+
+    clicked = pyqtSignal()
+    text_done = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(None, Qt.WindowType.Tool
+                         | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self._resolver = None
+        self._rect = None
+        self._text_mode = False
+        self._buffer = ""
+        self._focused_hint = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._timer = QTimer(self)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._follow)
+        self.hide()
+
+    # ---- 目标解析 ----
+    @staticmethod
+    def _rect_of(obj):
+        """把控件/QRect 统一换算成全局坐标矩形。"""
+        if obj is None:
+            return None
+        if isinstance(obj, QWidget):
+            if not obj.isVisible():
+                return None
+            tl = obj.mapToGlobal(obj.rect().topLeft())
+            br = obj.mapToGlobal(obj.rect().bottomRight())
+            return QRect(tl, br)
+        if isinstance(obj, QRect):
+            return None if obj.isEmpty() else obj
+        return None
+
+    def resolve_rect(self):
+        """解析当前目标矩形（全局坐标）；目标不可用时返回 None。"""
+        r = self._resolver
+        if r is None:
+            return None
+        try:
+            obj = r() if callable(r) else r
+        except Exception:
+            return None
+        return self._rect_of(obj)
+
+    def follow(self, resolver, show=True, text_mode=False):
+        """把高亮框定位到目标（控件 / 解析函数）；show=False 时只记录目标不显示。"""
+        self._resolver = resolver
+        self._text_mode = bool(text_mode)
+        self._buffer = ""
+        self._focused_hint = False
+        self._follow()
+        if self._rect is not None and show:
+            self.show()
+            self.raise_()
+            self._timer.start()
+            if self._text_mode:
+                self.activateWindow()
+                self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def hide_spotlight(self):
+        self._timer.stop()
+        self._resolver = None
+        self._rect = None
+        self._buffer = ""
+        self.setWindowOpacity(1.0)
+        self.hide()
+
+    def _follow(self):
+        r = self.resolve_rect()
+        if r is None:
+            self.hide_spotlight()
+            return
+        self._rect = r
+        self.setGeometry(r.x() - 7, r.y() - 7,
+                         max(26, r.width() + 15), max(26, r.height() + 15))
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor(249, 170, 11, 55))
+        p.setPen(QPen(QColor(COLORS["accent_orange"]), 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 6, 6)
+        if self._text_mode:
+            # 输入提示：已输入内容 + 回车完成的说明（只画在高亮框内，不写入真实控件）
+            txt = self._buffer or "请直接键入内容"
+            p.setPen(QColor("#FFFFFF"))
+            f = QFont("Microsoft YaHei")
+            f.setPixelSize(12)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(self.rect().adjusted(10, 6, -10, -6),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
+                       f"输入：{txt}")
+            p.setPen(QColor(COLORS["accent_orange"]))
+            p.drawText(self.rect().adjusted(10, 6, -10, -6),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom),
+                       "按回车完成（练习输入，不会生效）")
+
+    def mousePressEvent(self, event):
+        if self._text_mode:
+            # 输入模式：点击框内先聚焦本框，随后键入内容
+            self._focused_hint = True
+            self.activateWindow()
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.update()
+        else:
+            # 2026-12-10 修复：必须先隐藏当前框再发 clicked——clicked 会同步推进到
+            # 下一个目标并重新 show 高亮框，若在 emit 之后再 hide，会把刚显示出来的
+            # 下一个目标（如左侧导航栏）立即隐藏，用户看不到也点不到。
+            self.hide_spotlight()
+            self.clicked.emit()
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if not self._text_mode:
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            txt = self._buffer.strip()
+            if txt:
+                self._buffer = ""
+                self.text_done.emit(txt)
+            return
+        if key == Qt.Key.Key_Backspace:
+            self._buffer = self._buffer[:-1]
+            self.update()
+            return
+        t = event.text()
+        if t and t.isprintable():
+            self._buffer += t
+            self.update()
+
+
+class OnboardingDialog(QDialog):
+    """新手引导向导：11 步操作引导（原名「软件使用入门学习」）。
+
+    must_learn=True（非超级管理员且尚未学习过的新用户）时不可跳过 / 关闭，
+    必须逐步完成到最后一步；否则可点「跳过」或关闭。
+
+    2026-12-10 修订（V3.8.5.46）：涉及点击按钮的步骤必须先「模拟点击」才能进入下一步；
+    按钮行新增「上一步」；窗口由 560×470 缩小为 460×400。
+    2026-12-10 修订（V3.8.5.47，需求⑥）：按钮顺序改为「跳过 → 上一步 → 下一步」；
+    练习步骤不再只靠窗口内按钮，而是在**真实控件位置**显示橙色高亮框，
+    点击框内即完成练习；因需要点击真实界面位置，窗口改为非模态（置顶）。
+    2026-12-10 修订（需求⑨）：改为 11 步操作引导，每步包含多个按顺序点亮的目标
+    （如「按剔除口统计 → 按缺陷项统计 → 饼图 → 详情 → 检索 → 导出」）；
+    第二步真实打开产品管理窗口并切换产品、第四步真实进入相机调试页再返回；
+    料号/批号/检测项为「框内键入 + 回车」的练习输入，不写入真实控件。
+    """
+
+    def __init__(self, parent=None, must_learn=False):
+        super().__init__(parent)
+        self.must_learn = bool(must_learn)
+        self.completed = False
+        self._step = 0
+        self._action_i = 0
+        self._practice_done = False
+        self._practice_label = ""
+        self._practice_target = None
+        self._spotlight = None
+        self._placed = False
+        self.setWindowTitle("新手引导")
+        # 非模态：练习步骤需要在真实界面位置点击，模态会拦截高亮框的鼠标事件
+        self.setModal(False)
+        self.setWindowModality(Qt.WindowModality.NonModal)
+        self.setWindowFlag(Qt.WindowType.Tool, True)
+        # 不抢占焦点：打开引导 / 切换步骤时不打断用户在主界面其它位置的操作
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(460, 400)
+        self.setStyleSheet(f"QDialog {{ background-color: {COLORS['bg_dark']}; }}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 14, 20, 14)
+        root.setSpacing(10)
+
+        # 顶部：第 x / N 步 + 关闭
+        top = QHBoxLayout()
+        self.lbl_step = QLabel("")
+        self.lbl_step.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-size: 12px; background: transparent;")
+        top.addWidget(self.lbl_step)
+        top.addStretch(1)
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(24, 24)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; "
+            f"color: {COLORS['text_secondary']}; font-size: 14px; }}"
+            f"QPushButton:hover {{ color: {COLORS['text_primary']}; }}")
+        self.btn_close.clicked.connect(self._on_close_clicked)
+        top.addWidget(self.btn_close)
+        root.addLayout(top)
+
+        # 标题
+        self.lbl_title = QLabel("")
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet(
+            f"color: {COLORS['text_primary']}; font-size: 16px; font-weight: bold; "
+            f"background: transparent;")
+        root.addWidget(self.lbl_title)
+
+        # 正文
+        self.lbl_body = QLabel("")
+        self.lbl_body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_body.setWordWrap(True)
+        self.lbl_body.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-size: 12px; background: transparent;")
+        self.lbl_body.setMinimumHeight(96)
+        self.lbl_body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        root.addWidget(self.lbl_body, 1)
+
+        # 模拟点击练习区：本步要求点按钮时显示，点过才能进入下一步
+        self.practice_box = QWidget()
+        self.practice_box.setStyleSheet("background: transparent;")
+        pb = QHBoxLayout(self.practice_box)
+        pb.setContentsMargins(0, 0, 0, 0)
+        pb.setSpacing(8)
+        self.lbl_practice = QLabel("")
+        self.lbl_practice.setWordWrap(True)
+        self.lbl_practice.setStyleSheet(
+            f"color: {COLORS['accent_orange']}; font-size: 11px; background: transparent;")
+        pb.addWidget(self.lbl_practice, 1)
+        self.btn_practice = QPushButton("")
+        self.btn_practice.setFixedSize(104, 30)
+        self.btn_practice.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_practice.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['accent_orange']}; border: 1px solid {COLORS['accent_orange']}; "
+            f"border-radius: 4px; font-size: 12px; }}"
+            f"QPushButton:hover {{ background-color: {COLORS['accent_orange']}; color: white; }}"
+            f"QPushButton:disabled {{ color: {COLORS['text_secondary']}; "
+            f"border-color: {COLORS['border']}; }}")
+        self.btn_practice.clicked.connect(self._on_practice)
+        pb.addWidget(self.btn_practice)
+        root.addWidget(self.practice_box)
+
+        # 进度点
+        dots_row = QHBoxLayout()
+        dots_row.addStretch(1)
+        self._dots = []
+        for _ in ONBOARD_STEPS:
+            d = QLabel()
+            d.setFixedSize(8, 8)
+            self._dots.append(d)
+            dots_row.addWidget(d)
+            dots_row.addSpacing(6)
+        dots_row.addStretch(1)
+        root.addLayout(dots_row)
+
+        # 按钮（2026-12-10 需求⑥：顺序为 跳过 → 上一步 → 下一步）
+        btn_row = QHBoxLayout()
+        self.btn_row = btn_row
+        btn_row.setSpacing(8)
+        self.btn_skip = QPushButton("跳过")
+        self.btn_skip.setFixedSize(90, 32)
+        self.btn_skip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skip.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['bg_panel']}; color: {COLORS['text_primary']}; "
+            f"border: 1px solid {COLORS['border']}; border-radius: 4px; font-size: 13px; }}"
+            f"QPushButton:disabled {{ color: {COLORS['text_secondary']}; }}")
+        self.btn_skip.clicked.connect(self._on_skip)
+        btn_row.addWidget(self.btn_skip)
+        self.btn_prev = QPushButton("上一步")
+        self.btn_prev.setFixedSize(90, 32)
+        self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prev.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_primary']}; border: 1px solid {COLORS['border']}; "
+            f"border-radius: 4px; font-size: 13px; }}"
+            f"QPushButton:disabled {{ color: {COLORS['text_secondary']}; }}")
+        self.btn_prev.clicked.connect(self._on_prev)
+        btn_row.addWidget(self.btn_prev)
+        btn_row.addStretch(1)
+        self.btn_next = QPushButton("下一步")
+        self.btn_next.setFixedSize(110, 32)
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_next.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['accent_blue']}; color: white; "
+            f"border: none; border-radius: 4px; font-size: 13px; }}"
+            f"QPushButton:hover {{ background-color: #2F5BD0; }}"
+            f"QPushButton:disabled {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_secondary']}; }}")
+        self.btn_next.clicked.connect(self._on_next)
+        btn_row.addWidget(self.btn_next)
+        root.addLayout(btn_row)
+
+        if self.must_learn:
+            self.btn_skip.setEnabled(False)
+            self.btn_skip.setToolTip("新用户必须完成新手引导，无法跳过")
+            self.btn_close.setEnabled(False)
+            self.btn_close.setToolTip("新用户必须完成新手引导，无法关闭")
+
+        self._render()
+
+    def _step_actions(self):
+        """当前步骤的动作列表（按顺序逐个点亮）。"""
+        step = ONBOARD_STEPS[self._step] if 0 <= self._step < len(ONBOARD_STEPS) else {}
+        return (step or {}).get("actions") or []
+
+    def _current_action(self):
+        acts = self._step_actions()
+        if 0 <= self._action_i < len(acts):
+            return acts[self._action_i]
+        return None
+
+    def _step_finished(self):
+        return self._action_i >= len(self._step_actions())
+
+    def _render(self):
+        n = len(ONBOARD_STEPS)
+        step = ONBOARD_STEPS[self._step]
+        self.lbl_step.setText(f"第 {self._step + 1} / {n} 步")
+        self.lbl_title.setText(step.get("title", ""))
+        self.lbl_body.setText(step.get("body", ""))
+        self.btn_prev.setEnabled(self._step > 0)
+        self.btn_next.setText("完成" if self._step == n - 1 else "下一步")
+        # 每步从第一个动作重新开始（回退/前进后需要重新练习）
+        self._action_i = 0
+        self._practice_done = False
+        self._practice_label = ""
+        self._practice_target = None
+        # 第一步先回到生产运行界面，保证框选的区域都在当前可见页面
+        if self._step == 0:
+            win = self.parentWidget()
+            if win is not None and hasattr(win, "switch_page"):
+                try:
+                    win.switch_page(0)
+                except Exception:
+                    pass
+        self.practice_box.setVisible(bool(self._step_actions()))
+        self.btn_practice.setVisible(False)
+        self.btn_practice.setEnabled(True)
+        self.btn_practice.setText("")
+        self.btn_next.setEnabled(not self._step_actions())
+        for i, d in enumerate(self._dots):
+            if i == self._step:
+                color = COLORS["accent_blue"]
+            elif i < self._step:
+                color = "#2F5BD0"
+            else:
+                color = COLORS["border"]
+            d.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
+        # 第一步/切换步骤后先刷新提示，再等待目标控件布局完成（200ms 轮询自动接管）
+        self._sync_spotlight()
+        QTimer.singleShot(0, self._sync_spotlight)
+
+    def _resolve_target(self, key):
+        """把动作的目标键解析成真实控件 / 全局矩形解析函数（不可用返回 None）。
+
+        表格行、表格单元格随滚动/布局变化，用「解析函数」每次刷新时重新计算坐标。
+        """
+        win = self.parentWidget()
+        if win is None:
+            return None
+        prod = getattr(win, "production", None)
+
+        def _vis(w):
+            return w if (w is not None and w.isVisible()) else None
+
+        def _by_tip(tip):
+            for b in getattr(win, "nav_buttons", []) or []:
+                if b.toolTip() == tip and b.isVisible():
+                    return b
+            return None
+
+        def _cell_provider(table, col):
+            def _f():
+                if table is None or not table.isVisible() or table.rowCount() == 0:
+                    return None
+                it = table.item(0, col)
+                if it is None:
+                    return None
+                r = table.visualItemRect(it)
+                if r.isNull() or r.width() <= 0 or r.height() <= 0:
+                    return None
+                vp = table.viewport()
+                return QRect(vp.mapToGlobal(r.topLeft()),
+                             vp.mapToGlobal(r.bottomRight()))
+            return _f
+
+        if key == "top_bar":
+            return _vis(getattr(win, "_header_frame", None))
+        if key == "nav_bar":
+            return _vis(getattr(win, "_nav_frame", None))
+        if key == "footer":
+            return _vis(getattr(win, "_footer_frame", None))
+        if key == "cam_area":
+            return _vis(getattr(prod, "panels", [None])[0] if prod else None)
+        if key == "device_info":
+            panels = getattr(prod, "panels", None) or []
+            return _vis(panels[1] if len(panels) > 1 else None)
+        if key == "stats_card":
+            panels = getattr(prod, "panels", None) or []
+            return _vis(panels[3] if len(panels) > 3 else None)
+        if key == "log_card":
+            panels = getattr(prod, "panels", None) or []
+            return _vis(panels[4] if len(panels) > 4 else None)
+        if key == "btn_log_toggle":
+            return _vis(getattr(win, "btn_log_toggle", None))
+        if key == "btn_manage":
+            return _vis(getattr(win, "btn_manage", None))
+        if key == "manage_row":
+            dlg = getattr(win, "_onboard_manage_dlg", None)
+            tbl = getattr(dlg, "table", None)
+            if tbl is None or not tbl.isVisible() or tbl.rowCount() == 0:
+                return None
+
+            def _row_rect():
+                if not tbl.isVisible() or tbl.rowCount() == 0:
+                    return None
+                y = tbl.rowViewportPosition(0)
+                h = tbl.rowHeight(0)
+                if y < 0 or h <= 0:
+                    return None
+                vp = tbl.viewport()
+                return QRect(vp.mapToGlobal(QPoint(0, y)),
+                             vp.mapToGlobal(QPoint(vp.width() - 1, y + h - 1)))
+            return _row_rect
+        if key == "manage_switch":
+            dlg = getattr(win, "_onboard_manage_dlg", None)
+            return _vis(getattr(dlg, "_btn_switch", None))
+        if key == "scan_btn":
+            return _vis(getattr(prod, "scan_btn", None))
+        if key == "pn_edit":
+            return _vis(getattr(prod, "pn_edit", None))
+        if key == "lot_edit":
+            return _vis(getattr(prod, "lot_edit", None))
+        if key == "nav_cam1":
+            # 左侧相机导航按面命名（上表面/下表面…），相机1 = cam_start 对应的那一路
+            btns = getattr(win, "nav_buttons", None) or []
+            idx = getattr(win, "cam_start", 1)
+            return _vis(btns[idx] if 0 <= idx < len(btns) else None)
+        if key == "nav_production":
+            return _vis(_by_tip("生产运行"))
+        if key in ("cell_nominal", "cell_upper", "cell_lower"):
+            views = getattr(win, "debug_views", None) or []
+            table = getattr(views[0], "_table", None) if views else None
+            col = {"cell_nominal": 5, "cell_upper": 8, "cell_lower": 7}[key]
+            return _cell_provider(table, col)
+        if key == "btn_start":
+            return _vis(getattr(win, "btn_start", None))
+        if key == "btn_stop":
+            return _vis(getattr(win, "btn_stop", None))
+        if key in ("stat_reject", "stat_defect"):
+            btns = getattr(prod, "stat_mode_buttons", {}) or {}
+            return _vis(btns.get("按剔除口统计" if key == "stat_reject" else "按缺陷项统计"))
+        if key == "btn_pie":
+            return _vis(getattr(prod, "_btn_pie", None))
+        if key == "btn_detail":
+            return _vis(getattr(prod, "_btn_detail", None))
+        if key == "btn_search":
+            return _vis(getattr(prod, "_btn_search_stat", None))
+        if key == "btn_export":
+            return _vis(getattr(prod, "_btn_export_report", None))
+        if key == "log_detail":
+            return _vis(getattr(prod, "_btn_log_detail", None))
+        if key in ("log_export", "log_clear", "log_freeze"):
+            lv = getattr(prod, "_log_view", None)
+            attr = {"log_export": "_export_btn", "log_clear": "_clear_btn",
+                    "log_freeze": "_freeze_btn"}[key]
+            return _vis(getattr(lv, attr, None))
+        if key == "btn_model_training":
+            return _vis(getattr(win, "btn_model_training", None))
+        if key == "img_filter":
+            return _vis(getattr(win, "btn_img_filter", None))
+        if key == "cam_source":
+            grid = getattr(prod, "cam_grid", None)
+            cams = getattr(grid, "cams", None) or []
+            return _vis(getattr(cams[0], "_chan_combo", None) if cams else None)
+        if key == "defect_view":
+            return _vis(getattr(win, "lbl_defect_view", None))
+        if key == "nav_image_save":
+            return _vis((getattr(win, "_func_nav", {}) or {}).get("image_save"))
+        if key == "glass_clean":
+            return _vis(getattr(prod, "_btn_glass_clean", None))
+        return None
+
+    def _resolve_practice_target(self):
+        """当前动作的目标（兼容旧接口）：控件或矩形解析函数，不可用时返回 None。"""
+        act = self._current_action()
+        return self._resolve_target(act[1]) if act else None
+
+    def _sync_spotlight(self):
+        """按当前动作刷新真实位置高亮框（找不到目标时退回窗口内练习按钮）。"""
+        act = self._current_action()
+        if act is None:
+            if self._spotlight is not None:
+                self._spotlight.hide_spotlight()
+            self.btn_practice.setVisible(False)
+            self._practice_label = ""
+            self._practice_target = None
+            self.lbl_practice.setText("本步动作已完成，可以点「下一步」继续。")
+            self.btn_next.setEnabled(True)
+            return
+        label, key, mode = act
+        self._practice_label = label
+        total = len(self._step_actions())
+        idx = self._action_i + 1
+        target = self._resolve_target(key)
+        available = target is not None
+        if available and callable(target) and not isinstance(target, QWidget):
+            try:
+                available = OnboardSpotlight._rect_of(target()) is not None
+            except Exception:
+                available = False
+        self._practice_target = target if (available and not callable(target)) else None
+        if not available:
+            if self._spotlight is not None:
+                self._spotlight.hide_spotlight()
+            self.btn_practice.setVisible(True)
+            self.btn_practice.setEnabled(True)
+            self.btn_practice.setText(label)
+            self.lbl_practice.setText(
+                f"（{idx}/{total}）请在窗口中点击「{label}」完成本步练习")
+            return
+        self.btn_practice.setVisible(False)
+        hint = "请在橙色框内键入内容并按回车" if mode == "input" else "请在橙色框内点击"
+        self.lbl_practice.setText(f"（{idx}/{total}）{hint}「{label}」")
+        if self._spotlight is None:
+            self._spotlight = OnboardSpotlight(self)
+            self._spotlight.clicked.connect(self._on_practice)
+            self._spotlight.text_done.connect(self._on_text_done)
+        self._spotlight.follow(target, show=self.isVisible(),
+                               text_mode=(mode == "input"))
+        self._ensure_target_visible()
+
+    def _center_on_parent(self):
+        """把引导窗口放到主界面正中间（2026-12-10 需求）。"""
+        p = self.parentWidget()
+        if p is not None:
+            g = p.mapToGlobal(p.rect().topLeft())
+            self.move(g.x() + max(0, (p.width() - self.width()) // 2),
+                      g.y() + max(0, (p.height() - self.height()) // 2))
+            return
+        scr = self.screen().availableGeometry() if self.screen() else None
+        if scr is not None:
+            self.move(scr.center().x() - self.width() // 2,
+                      scr.center().y() - self.height() // 2)
+
+    def _ensure_target_visible(self):
+        """引导窗口若遮住当前目标，自动挪到不遮挡的一侧（保证用户能点到）。
+
+        候选位置按「目标下方 → 上方 → 右侧 → 左侧 → 屏幕四角」依次尝试，
+        都限制在屏幕可用区域内；找到第一个与目标框不相交的位置即移动。
+        """
+        spot = self._spotlight
+        if spot is None or not self.isVisible():
+            return
+        tr = spot.resolve_rect()
+        if tr is None:
+            return
+        zone = tr.adjusted(-10, -10, 10, 10)
+        if not self.frameGeometry().intersects(zone):
+            return
+        scr = self.screen().availableGeometry() if self.screen() else None
+        if scr is None:
+            return
+        w, h = self.width(), self.height()
+        cands = [
+            (tr.x(), tr.bottom() + 14),
+            (tr.x(), tr.top() - h - 14),
+            (tr.right() + 14, tr.y()),
+            (tr.left() - w - 14, tr.y()),
+            (scr.right() - w - 20, scr.bottom() - h - 20),
+            (scr.left() + 20, scr.top() + 20),
+            (scr.right() - w - 20, scr.top() + 20),
+            (scr.left() + 20, scr.bottom() - h - 20),
+        ]
+        for x, y in cands:
+            x = max(scr.left() + 8, min(x, scr.right() - w - 8))
+            y = max(scr.top() + 8, min(y, scr.bottom() - h - 8))
+            if not QRect(x, y, w, h).intersects(zone):
+                self.move(x, y)
+                return
+
+    def _perform_real(self, key):
+        """真实操作（仅第二步 / 第四步需要）：打开窗口、选行、切换产品、切换页面。"""
+        win = self.parentWidget()
+        if win is None:
+            return
+        try:
+            if key == "btn_manage":
+                fn = getattr(win, "_open_manage_product_for_guide", None)
+                if callable(fn):
+                    fn()
+            elif key == "manage_row":
+                dlg = getattr(win, "_onboard_manage_dlg", None)
+                tbl = getattr(dlg, "table", None)
+                if tbl is not None and tbl.rowCount() > 0:
+                    tbl.selectRow(0)
+            elif key == "manage_switch":
+                dlg = getattr(win, "_onboard_manage_dlg", None)
+                btn = getattr(dlg, "_btn_switch", None)
+                tbl = getattr(dlg, "table", None)
+                if btn is not None:
+                    if tbl is not None and tbl.rowCount() > 0 and tbl.currentRow() < 0:
+                        tbl.selectRow(0)
+                    btn.click()
+            elif key == "nav_cam1":
+                win.switch_page(getattr(win, "cam_start", 1))
+            elif key == "nav_production":
+                win.switch_page(0)
+            elif key == "btn_log_toggle":
+                # 运行日志默认隐藏：本步先真实展开（已展开则保持不动）
+                prod = getattr(win, "production", None)
+                if prod is not None and not bool(
+                        getattr(prod, "_log_card_visible", False)):
+                    fn = getattr(win, "_toggle_log_card", None)
+                    if callable(fn):
+                        fn()
+        except Exception:
+            pass
+
+    def _complete_action(self):
+        """当前动作完成：推进到下一个动作，全部完成则解锁「下一步」。"""
+        self._action_i += 1
+        self._practice_done = True
+        if self._spotlight is not None:
+            self._spotlight.hide_spotlight()
+        self._sync_spotlight()
+
+    def _on_practice(self):
+        """完成当前动作：真实动作代为执行，其余只记录完成状态（不影响软件）。"""
+        act = self._current_action()
+        if act is None:
+            return
+        label, key, mode = act
+        if mode == "input":
+            return          # 输入动作必须键入内容后按回车
+        if mode == "real":
+            self._perform_real(key)
+        self._complete_action()
+
+    def _on_text_done(self, text):
+        """输入类动作：框内键入内容后按回车完成（内容只用于练习，不写入真实控件）。"""
+        act = self._current_action()
+        if act is None or act[2] != "input":
+            return
+        self._complete_action()
+
+    def _on_prev(self):
+        if self._step <= 0:
+            return
+        self._step -= 1
+        self._render()
+
+    def _on_next(self):
+        # 本步还有未完成的动作：停在当前步（按钮本应已禁用，此处兜底）
+        if not self._step_finished():
+            return
+        if self._step >= len(ONBOARD_STEPS) - 1:
+            self.completed = True
+            self.accept()
+            return
+        self._step += 1
+        self._render()
+
+    def _on_skip(self):
+        if self.must_learn:
+            return
+        if not self._confirm_skip():
+            return
+        self.accept()
+
+    def _confirm_skip(self):
+        """「跳过」需二次确认（2026-12-10 需求）：避免误触直接结束整个引导。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("跳过新手引导")
+        box.setText("确定要跳过整个新手引导吗？")
+        box.setInformativeText(
+            "跳过后本次引导会立即结束，之后可点击左下角的「?」图标重新打开。")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes
+                               | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.button(QMessageBox.StandardButton.Yes).setText("跳过引导")
+        box.button(QMessageBox.StandardButton.No).setText("继续学习")
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def _on_close_clicked(self):
+        if self.must_learn:
+            return
+        self.reject()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次显示居中，避免窗口本身挡住高亮框指向的控件；若仍遮挡则自动挪位
+        if not self._placed:
+            self._placed = True
+            self._center_on_parent()
+        self._sync_spotlight()
+        self._ensure_target_visible()
+
+    def done(self, result):
+        # 关闭 / 完成 / 跳过时一并收起高亮框，并关掉引导打开的「管理产品」窗口
+        if self._spotlight is not None:
+            self._spotlight.hide_spotlight()
+        win = self.parentWidget()
+        dlg = getattr(win, "_onboard_manage_dlg", None) if win is not None else None
+        if dlg is not None and dlg.isVisible():
+            dlg.close()
+        super().done(result)
+
+    def keyPressEvent(self, event):
+        # 必须学习时屏蔽 Esc 退出
+        if event.key() == Qt.Key.Key_Escape and self.must_learn:
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        if self.must_learn:
+            event.ignore()
+            return
+        super().closeEvent(event)

@@ -1,0 +1,40 @@
+[
+  {
+    "id": "c44682e2-29d4-46a1-a7f5-b3bc3775bf97",
+    "created_at": "20261112 17:48:08",
+    "product_type": "电容",
+    "product_model": "0402",
+    "product_spec": "Ver01",
+    "description": "MLCC，母版，不可删除",
+    "camera_configs": [
+      "上表面检测",
+      "下表面检测",
+      "前端面检测",
+      "后端面检测",
+      "外侧面检测",
+      "内侧面检测",
+      "无",
+      "无"
+    ],
+    "is_template": true
+  },
+  {
+    "id": "25fc9c76-4c75-4119-8502-fdb1d605a43c",
+    "created_at": "20261112 17:48:08",
+    "product_type": "电阻",
+    "product_model": "0603",
+    "product_spec": "Ver01",
+    "description": "贴片厚膜电阻，母版，不可删除",
+    "camera_configs": [
+      "上表面检测",
+      "下表面检测",
+      "前端面检测",
+      "后端面检测",
+      "外侧面检测",
+      "内侧面检测",
+      "无",
+      "无"
+    ],
+    "is_template": true
+  }
+]

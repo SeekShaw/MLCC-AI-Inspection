@@ -44,7 +44,8 @@ def _build_defect_samples(ng_per_station=6, ok_per_station=3, rst_per_station=2)
     pool = []
     for d, w in _DEFECT_BASE.items():
         pool += [d] * max(1, w // 4)
-    cams = [f"相机{i}" for i in range(1, 9)]
+    # 相机7/相机8 隐藏（2026-12-10 需求）：只生成/展示前 6 路工位图像
+    cams = [f"相机{i}" for i in range(1, 7)]
     now = datetime.now()
     items = []
     seq = 0
@@ -310,7 +311,7 @@ class DefectImageWindow(QDialog):
         lay.setSpacing(6)
 
         # 计算每个工位缓存的 NG 图数（NG = NG1 + NG2，与缓存数据一致，固定不随结果筛选变化）
-        cams = [f"相机{i}" for i in range(1, 9)]   # 与 _build_defect_samples 的工位一致
+        cams = [f"相机{i}" for i in range(1, 7)]   # 与 _build_defect_samples 的工位一致
         ng_counts = {c: 0 for c in cams}
         for it in self._all_items:
             if it.get("result") in ("NG1", "NG2"):
@@ -392,7 +393,7 @@ class DefectImageWindow(QDialog):
 
     def _refresh_stat_counts(self):
         """刷新下拉项与各工位 NG 图数汇总（缓存重建后调用，保留当前工位筛选）。"""
-        cams = [f"相机{i}" for i in range(1, 9)]
+        cams = [f"相机{i}" for i in range(1, 7)]      # 相机7/相机8 隐藏
         ng_counts = {c: 0 for c in cams}
         for it in self._all_items:
             if it.get("result") in ("NG1", "NG2"):
@@ -475,7 +476,7 @@ class DefectImageWindow(QDialog):
             self._show_current()
 
     def _show_current(self):
-        if not self._items:
+        if not self._items or getattr(self, "_img_area", None) is None:
             return
         self._idx = max(0, min(self._idx, len(self._items) - 1))
         it = self._items[self._idx]
@@ -495,6 +496,11 @@ class DefectImageWindow(QDialog):
         """按当前缩放比例渲染大图（1.0=适应预览区宽度）。"""
         if not self._items:
             return
+        # 窗口构造过程中 resizeEvent 可能先于界面创建完成触发，缺少控件时直接跳过
+        if getattr(self, "_img_area", None) is None or getattr(self, "_img_label", None) is None:
+            return
+        if not 0 <= self._idx < len(self._items):
+            self._idx = max(0, min(self._idx, len(self._items) - 1))
         src = self._items[self._idx]["pixmap"]
         base_w = max(200, self._img_area.width() - 24)
         base_h = max(150, self._img_area.height() - 24)
@@ -545,6 +551,10 @@ class DefectImageWindow(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._render_image()
+
+    def showEvent(self, event):
+        super().showEvent(event)
         self._render_image()
 
 

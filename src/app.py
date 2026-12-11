@@ -15,6 +15,8 @@ from PyQt6.QtGui import QFont, QFontMetrics, QIcon, QPainter, QColor, QPen, QPix
 import styles
 from styles import MAIN_STYLE, COLORS, set_theme, get_theme_name, register_restyle
 from production_view import ProductionView, CAMERA_NAMES
+# 相机显示范围：相机7 / 相机8 的导航图标与调试页面在界面隐藏
+from camera_scope import VISIBLE_CAMERA_COUNT
 from debug_view import DebugView
 from new_product_dialog import NewProductDialog
 from product_manager_dialog import (
@@ -221,7 +223,7 @@ from alarm_dialog import AlarmSettingsDialog
 from nav_dialogs import (
     BoxMonitorDialog, LogManagerDialog, SystemConfigDialog,
     AdvancedSettingsDialog, PlaceholderDialog, AboutDialog,
-    PasswordConfirmDialog, ImageSaveDialog,
+    PasswordConfirmDialog, ImageSaveDialog, OnboardingDialog,
 )
 from vision_copilot import VisionCopilotDialog
 
@@ -387,10 +389,8 @@ class MainWindow(QMainWindow):
             QFrame {{ background-color: {COLORS["bg_panel"]}; border-right: 1px solid {COLORS["border"]}; }}
         """)
         nav_layout = QVBoxLayout(nav)
-        # 底部留 12px（＝内容区底边距）：导航栏贯穿整个窗口高度，而底部状态栏
-        # 只在右侧内容列（距窗口底 12px、高 28px）；留出同样 12px 后，
-        # 最底部「用户管理（用户中心）」图标与底部状态栏保持同一高度（2026-11-11）
-        nav_layout.setContentsMargins(0, 0, 0, 12)
+        # 2026-12-10 修订：顶部/底部/左右均不留白，导航栏与内容区背景贴边显示
+        nav_layout.setContentsMargins(0, 0, 0, 0)
         nav_layout.setSpacing(0)
 
         self.nav_buttons = []
@@ -465,9 +465,15 @@ class MainWindow(QMainWindow):
         # 相机分组：一路相机一个图标按钮，点击打开对应调试界面
         # 2026-11-12 需求：图标右上角加 [1]..[8] 尾标区分各工位相机
         cam_start = 1
+        self._hidden_cam_pages = []   # 相机7/相机8 对应的页面序号（不可进入）
         for i, name in enumerate(CAMERA_NAMES):
-            self._add_nav_btn(cam_vbox, "📷", name, cam_start + i, tip=name,
-                              perm="camera_debug", badge=f"[{i + 1}]")
+            btn = self._add_nav_btn(cam_vbox, "📷", name, cam_start + i, tip=name,
+                                    perm="camera_debug", badge=f"[{i + 1}]")
+            # 相机7 / 相机8 隐藏：图标不显示（页面序号保持不变，避免其它页面错位）
+            if i >= VISIBLE_CAMERA_COUNT:
+                btn.setVisible(False)
+                btn.setEnabled(False)
+                self._hidden_cam_pages.append(cam_start + i)
 
         nav_layout.addWidget(cam_group)
         # 中部弹性留白：把底部功能按钮组推到导航栏最下方
@@ -485,9 +491,9 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(func_group)
         self.cam_start = cam_start
 
-        # 主内容区（顶部不留白）
+        # 主内容区：上下左右全部贴边（2026-12-10 修订，界面内容背景贴边显示）
         content = QVBoxLayout()
-        content.setContentsMargins(16, 0, 16, 12)
+        content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(10)
 
         # 注：原「顶部信息栏」软件名称 + 软件版本卡片（topbar）已按需求删除；
@@ -498,7 +504,7 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(52)
         self._header_frame = header
         header.setStyleSheet(f"""
-            QFrame {{ background-color: {COLORS["bg_panel"]}; border-radius: 8px; }}
+            QFrame {{ background-color: {COLORS["bg_panel"]}; border-radius: 0; }}
         """)
         header_layout = QHBoxLayout(header)
         # 左侧保留 16px，右侧缩到 8px，让当前用户信息更贴近最右边缘
@@ -518,8 +524,8 @@ class MainWindow(QMainWindow):
         prod_box_layout.addWidget(prod_label)
         # 有底色的标签窗体：背景蓝、白字、圆角；不固定宽度，仅由文字 + 内边距决定，
         # 因此窗体宽度随字符数量自适应。
-        # 显示内容优先取「产品类型（自定义）/产品型号（自定义）」，为空时回退到
-        # 默认「产品类型/产品型号」；规格（如 Ver01）不再显示。
+        # 显示内容优先取「产品类型（自定义）/封装规格（自定义）」，为空时回退到
+        # 默认「产品类型/封装规格」；规格（如 Ver01）不再显示。
         _chip_style = (
             f"background-color: {COLORS['accent_green']}; color: #FFFFFF; "
             f"font-family: 'Microsoft YaHei'; font-size: 14px; font-weight: bold; "
@@ -624,7 +630,7 @@ class MainWindow(QMainWindow):
         self.production.set_alarm_stop_callback(self._on_stop)
         # 生产界面「设备编码」初始同步自用户中心的设备编码设置
         self.production.set_device_code(self.user_manager.device_code)
-        # 「生产报表」筛选数据的示例值取自当前产品配置（产品类型 / 产品型号）
+        # 「生产报表」筛选数据的示例值取自当前产品配置（产品类型 / 封装规格）
         self.production._report_product = self.current_product
         # 当前登录用户写入生产界面，供运行日志记录操作人
         self.production.set_current_user(self.current_user["name"],
@@ -688,7 +694,7 @@ class MainWindow(QMainWindow):
         footer.setFixedHeight(28)
         self._footer_frame = footer
         footer.setStyleSheet(f"""
-            QFrame {{ background-color: {COLORS["bg_panel"]}; border-radius: 4px; }}
+            QFrame {{ background-color: {COLORS["bg_panel"]}; border-radius: 0; }}
         """)
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(12, 0, 12, 0)
@@ -709,6 +715,19 @@ class MainWindow(QMainWindow):
             f"padding: 2px 10px; font-size: 12px;")
         self.btn_about.clicked.connect(self._open_about)
         footer_layout.addWidget(self.btn_about)
+        # 「新手引导」小图标（2026-12-10 需求，V3.8.5.46 改名）：位于「关于」右侧，
+        # 点击重新打开新手引导，悬浮提示「新手引导」。
+        self.btn_onboarding = QPushButton("?")
+        self.btn_onboarding.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_onboarding.setFixedSize(22, 22)
+        self.btn_onboarding.setToolTip("新手引导")
+        self.btn_onboarding.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['accent_blue']}; border: 1px solid {COLORS['border']}; "
+            f"border-radius: 11px; font-size: 13px; font-weight: bold; padding: 0; }}"
+            f"QPushButton:hover {{ background-color: {COLORS['accent_blue']}; color: white; }}")
+        self.btn_onboarding.clicked.connect(lambda: self._open_onboarding(False))
+        footer_layout.addWidget(self.btn_onboarding)
         # 语言：独立左对齐（「语言：」前缀 + 可下拉切换语言的按钮，默认中文）
         lang_prefix = QLabel("语言：")
         lang_prefix.setStyleSheet(
@@ -784,6 +803,20 @@ class MainWindow(QMainWindow):
             f"color: {COLORS['text_secondary']}; font-size: 11px;")
         self.lbl_oee_footer.setVisible(bool(self._adv_settings.get("oee", False)))
         footer_layout.addWidget(self.lbl_oee_footer)
+        # 「运行日志展开/隐藏」切换按钮（2026-12-10 需求）：位于「运行时间」右侧，
+        # 隐藏时生产界面统计卡自动拉长占满右列，显隐状态落盘记忆。
+        self.btn_log_toggle = QPushButton("运行日志：展开")
+        self.btn_log_toggle.setFixedHeight(22)
+        self.btn_log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log_toggle.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_secondary']}; border: 1px solid {COLORS['border']}; "
+            f"border-radius: 4px; padding: 2px 10px; font-size: 11px; }}"
+            f"QPushButton:hover {{ border-color: {COLORS['accent_blue']}; "
+            f"color: {COLORS['text_primary']}; }}")
+        self.btn_log_toggle.setToolTip("展开 / 隐藏「运行日志」卡片（状态会被记住）")
+        self.btn_log_toggle.clicked.connect(self._toggle_log_card)
+        footer_layout.addWidget(self.btn_log_toggle)
         # 运行计时刷新定时器：仅运行中启动；停止后标签冻结在已累计值（暂停计入）
         self._runtime_timer = QTimer(self)
         self._runtime_timer.setInterval(1000)
@@ -989,6 +1022,35 @@ class MainWindow(QMainWindow):
         """
         apply_permissions(self, self._can)
 
+        # 2026-12-10 需求：「统计信息」「运行日志」卡片已改为两界面共用同一实例，
+        # 调试界面自带的镜像统计卡与日志视图始终隐藏（否则登录/切用户/权限保存后的
+        # 权限刷新会把它们重新显示出来，造成重复）。
+        for _dv in getattr(self, "debug_views", []):
+            for _attr in ("stats_card", "_run_log"):
+                _w = getattr(_dv, _attr, None)
+                if _w is not None and not _w.isHidden():
+                    _w.setVisible(False)
+
+        # 「运行日志」卡片显隐（2026-12-10 需求）：用户偏好（默认隐藏）与 log_manage
+        # 权限同时生效；隐藏时统计卡自动拉长占满右列，底部切换按钮同步文案。
+        _prod = getattr(self, "production", None)
+        if _prod is not None and len(getattr(_prod, "panels", [])) > 4:
+            _can_log = self._can("log_manage")
+            _log_card = _prod.panels[4]
+            _want = bool(getattr(_prod, "_log_card_visible", False)) and _can_log
+            if _log_card.isHidden() == _want:
+                _log_card.setVisible(_want)
+            # 「模拟生产」按钮显隐按 权限 + 运行状态 双重判定（权限刷新会覆盖为可见，
+            # 这里按当前运行 / 模拟生产状态重新收敛，2026-12-10 需求）
+            if hasattr(_prod, "_refresh_simulate_btn"):
+                _prod._refresh_simulate_btn()
+            if hasattr(_prod, "_apply_default_layout"):
+                _prod._apply_default_layout()
+            if getattr(self, "btn_log_toggle", None) is not None:
+                self.btn_log_toggle.setVisible(_can_log)
+                self._sync_log_toggle_text()
+            self._sync_debug_right_width()
+
         # 检测项列表「按列头细分权限」的整列只读/编辑拦截，由下方
         # ``_sync_reject_debug_state`` → ``on_reject_debug_mode_changed`` 统一刷新
         # （每工位只刷一次）；此处若再刷一遍会与它重复，切换用户时放大卡顿，故不重复。
@@ -1006,7 +1068,9 @@ class MainWindow(QMainWindow):
         for i in range(len(CAMERA_NAMES)):
             idx = cam_start + i
             if 0 <= idx < len(self.nav_buttons):
-                self.nav_buttons[idx].setVisible(cam_ok)
+                # 相机7/相机8 隐藏：即使有 camera_debug 权限也不显示图标
+                self.nav_buttons[idx].setVisible(
+                    cam_ok and i < VISIBLE_CAMERA_COUNT)
         # 页面：正在调试页而权限已被撤销时，退回生产运行首页
         stack = getattr(self, "stack", None)
         if stack is not None and cam_start <= stack.currentIndex() < cam_start + len(CAMERA_NAMES) \
@@ -1308,6 +1372,50 @@ class MainWindow(QMainWindow):
         self._show_modeless("_dlg_reject", RejectSettingsDialog)
         self.production.log_operation(self.current_user["name"], "打开了剔除设定")
 
+    def _open_onboarding(self, must_learn=False):
+        """打开「新手引导」；完成学习后按当前用户记录学习状态。
+
+        2026-12-10 需求⑥：练习步骤要在真实控件位置的高亮框内点击，模态窗口会拦截
+        高亮框的鼠标事件，故改为非模态置顶窗口，关闭/完成后由 finished 信号收尾。
+        """
+        dlg = getattr(self, "_onboarding_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return dlg
+        dlg = OnboardingDialog(self, must_learn=must_learn)
+        self._onboarding_dlg = dlg
+        dlg.finished.connect(lambda _r, d=dlg: self._on_onboarding_finished(d))
+        dlg.show()
+        dlg.raise_()          # 置顶显示但不抢焦点，避免打断主界面其它操作
+        return dlg
+
+    def _on_onboarding_finished(self, dlg):
+        """新手引导关闭后：只有「完成」才写入当前用户的学习标记。"""
+        if getattr(dlg, "completed", False):
+            self._mark_onboarded()
+
+    def _mark_onboarded(self):
+        """将当前用户标记为已完成新手引导（持久化）。"""
+        u = self.current_user or {}
+        uname = u.get("username")
+        if not uname:
+            return
+        try:
+            self.user_manager.set_user_onboarded(uname, True)
+            u["onboarded"] = True
+        except Exception:
+            pass
+
+    def maybe_start_onboarding(self):
+        """启动后对「非超级管理员且尚未学习过」的用户强制弹出新手引导（不可跳过）。"""
+        u = self.current_user or {}
+        if u.get("category") == "超级管理员":
+            return
+        if u.get("onboarded"):
+            return
+        self._open_onboarding(True)
+
     def _open_about(self):
         """打开「关于」：显示当前软件信息（名称 / 版本 / 设备信息）与厂商信息。"""
         name = (self.user_manager.software_name or "").strip() or "电子元件视觉检测系统"
@@ -1316,15 +1424,32 @@ class MainWindow(QMainWindow):
                     company=COMPANY_NAME, copyright_text=COMPANY_COPYRIGHT).exec()
 
     def _open_defect_images(self):
-        """打开「缺陷图查看」窗口：展示所有工位最新的 50 张缺陷图（懒创建，单例）。"""
-        w = getattr(self, "_defect_image_window", None)
-        if w is None:
-            from defect_image_window import DefectImageWindow
-            w = DefectImageWindow(self)
-            self._defect_image_window = w
-        w.show()
-        w.raise_()
-        w.activateWindow()
+        """打开「缺陷图查看」窗口：展示所有工位最新的缺陷图（懒创建，单例）。
+
+        2026-12-10 修复「点击后闪退」：窗口构建/渲染异常不得再让进程退出，
+        捕获后写入 crash.log 并给出非模态提示，已创建的窗口仍可继续使用。
+        """
+        try:
+            w = getattr(self, "_defect_image_window", None)
+            if w is None:
+                from defect_image_window import DefectImageWindow
+                w = DefectImageWindow(self)
+                self._defect_image_window = w
+            w.show()
+            w.raise_()
+            w.activateWindow()
+        except Exception:
+            import traceback
+            try:
+                from crash_guard import write_log
+                write_log("打开缺陷图查看失败：\n" + traceback.format_exc())
+            except Exception:
+                pass
+            try:
+                QMessageBox.warning(self, "操作未完成",
+                                    "打开「缺陷图查看」时出现异常，已记录到 crash.log。")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # 底部状态栏下拉按钮（通用构造器）
@@ -1645,15 +1770,61 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     def switch_page(self, index):
+        # 相机7 / 相机8：整页隐藏，禁止进入（图标已不显示）
+        if index in getattr(self, "_hidden_cam_pages", []):
+            index = 0
         # 无 camera_debug 权限时禁止进入任何相机调试页面（含直接调用绕过入口）
         cam_start = getattr(self, "cam_start", 1)
         if cam_start <= index < cam_start + len(CAMERA_NAMES) \
                 and not self._can("camera_debug"):
             self._deny()
             index = 0
+        self._dock_stats_card(index)
         self.stack.setCurrentIndex(index)
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
+
+    def _dock_stats_card(self, index):
+        """把「统计信息」「运行日志」卡片停靠到即将显示的页面（2026-12-10 需求）。
+
+        生产运行界面与各相机调试界面共用**同一个**统计卡片与同一个运行日志卡片：
+        切到调试界面时把它们从生产界面移入该调试页右栏（统计信息在上、运行日志在
+        下），切回生产界面时移回原位。因此统计数值、日志内容始终同源，筛选/排序/
+        展开/配置、冻结/清除/导出等操作状态也不会因切换界面而重置或改变。
+        调试界面原有的独立镜像卡片与日志视图始终隐藏。
+        """
+        prod = getattr(self, "production", None)
+        panels = getattr(prod, "panels", None) or []
+        stack = getattr(self, "stack", None)
+        if len(panels) < 5 or stack is None:
+            return
+        stats_card, log_card = panels[3], panels[4]
+        target = stack.widget(index)
+        is_debug = target is not None and target is not prod \
+            and hasattr(target, "adopt_shared_stats")
+        # 同一时刻只在一个页面显示：先把两张卡片从其它调试页移除
+        for i in range(stack.count()):
+            w = stack.widget(i)
+            if w is not target and hasattr(w, "release_shared_stats"):
+                w.release_shared_stats(stats_card, log_card)
+        if is_debug:
+            # 右栏卡片宽度与生产运行界面统计卡片一致（2026-12-10 需求）
+            target.set_right_width(getattr(prod, "_stats_col_w", 0) or 0)
+            target.adopt_shared_stats(stats_card, log_card)
+        else:
+            # 切回生产界面：先记录显隐（权限可能已隐藏日志卡），换父后再恢复
+            states = {id(card): card.isHidden() for card in (stats_card, log_card)}
+            moved = False
+            for card in (stats_card, log_card):
+                if card.parent() is not prod:
+                    card.setParent(prod)
+                    moved = True
+            if moved:
+                for card in (stats_card, log_card):
+                    card.setVisible(not states[id(card)])
+                prod._apply_default_layout()   # 恢复生产界面中的绝对布局位置（日志隐藏时统计卡拉长）
+            else:
+                prod._apply_default_layout()
 
     def _startup_log(self, msg):
         """把『设备启动』链路关键步骤写入 output/startup_diag.log，便于真机复现卡点。
@@ -1731,6 +1902,33 @@ class MainWindow(QMainWindow):
         self._runtime_show_start = not self._runtime_show_start
         self._refresh_runtime_footer()
 
+    # ---------------- 底部「运行日志展开/隐藏」切换 ----------------
+    def _sync_log_toggle_text(self):
+        """按运行日志卡当前显隐刷新切换按钮文案（按钮文案 = 点击后的动作）。"""
+        btn = getattr(self, "btn_log_toggle", None)
+        prod = getattr(self, "production", None)
+        if btn is None or prod is None:
+            return
+        visible = bool(getattr(prod, "_log_card_visible", False))
+        btn.setText("运行日志：收起" if visible else "运行日志：展开")
+
+    def _toggle_log_card(self):
+        """展开 / 隐藏「运行日志」卡片：隐藏时统计卡自动拉长占满右列。"""
+        prod = getattr(self, "production", None)
+        if prod is None:
+            return
+        if not self._can("log_manage"):
+            return          # 无权限时不允许展开运行日志卡
+        show = not bool(getattr(prod, "_log_card_visible", False))
+        prod.set_log_card_visible(show)
+        self._sync_log_toggle_text()
+        self._sync_debug_right_width()      # 调试页共享卡片高度同步（隐藏时统计卡占满）
+        try:
+            prod.log_operation(self.current_user["name"],
+                               "运行日志面板：展开" if show else "运行日志面板：隐藏")
+        except Exception:
+            pass
+
     def _refresh_sysres_footer(self):
         """刷新底部「CPU / 内存」占用：按当前电脑实际情况显示（每 2s 由定时器调用）。"""
         self._refresh_oee_footer()   # 停机期间也持续刷新稼动率（分子冻结、分母继续）
@@ -1768,6 +1966,17 @@ class MainWindow(QMainWindow):
         self._startup_log("=== _on_start called ===")
         if self._playing:
             self._startup_log("already playing -> return")
+            return
+        # 模拟生产进行中：点击「设备启动」不生效，提示等模拟结束后再点（2026-12-10 需求）
+        if hasattr(self.production, "is_simulating") and self.production.is_simulating():
+            self._startup_log("simulating -> block start")
+            with _suppress_other_topmost():
+                box = QMessageBox(
+                    QMessageBox.Icon.Information, "提示",
+                    "当前正在模拟生产中，等结束后再点击设备启动按钮",
+                    QMessageBox.StandardButton.Ok, self)
+                box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+                box.exec()
             return
         pn = self.production.pn_edit.text().strip()
         lot = self.production.lot_edit.text().strip()
@@ -1886,6 +2095,10 @@ class MainWindow(QMainWindow):
                 "description": dlg.product_description or _description_for(dlg.product_type),
                 "custom_type_display": dlg.custom_type_display,
                 "custom_model_display": dlg.custom_model_display,
+                "custom_capacitance_display": dlg.custom_capacitance_display,
+                "custom_capacitance_unit": dlg.custom_capacitance_unit,
+                "custom_voltage_display": dlg.custom_voltage_display,
+                "custom_material_display": dlg.custom_material_display,
                 "product_length": dlg.product_length,
                 "product_length_lower_tol": dlg.product_length_lower_tol,
                 "product_length_upper_tol": dlg.product_length_upper_tol,
@@ -1917,6 +2130,33 @@ class MainWindow(QMainWindow):
         dlg.exec()
         save_products(self.products)  # 编辑/拷贝/删除/导入后统一落盘
 
+    def _open_manage_product_for_guide(self):
+        """新手引导专用：非模态打开「管理产品」窗口（供引导框选列表与「切换产品」）。
+
+        正常入口 ``_open_manage_product`` 用 ``exec()`` 模态阻塞，会挡住引导的
+        橙色高亮框（无法点击/框选），因此引导改用非模态 ``show()``；窗口关闭
+        （含「切换产品」触发的 accept）后统一落盘，行为与正常入口一致。
+        """
+        dlg = getattr(self, "_onboard_manage_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return dlg
+        dlg = ProductManagerDialog(self.products, self)
+        dlg.setModal(False)
+        dlg.finished.connect(self._on_guide_manage_closed)
+        dlg.show()
+        self._onboard_manage_dlg = dlg
+        return dlg
+
+    def _on_guide_manage_closed(self, _result=0):
+        """引导打开的「管理产品」窗口关闭：统一落盘并释放引用（同正常入口）。"""
+        self._onboard_manage_dlg = None
+        try:
+            save_products(self.products)
+        except Exception:
+            pass
+
     def _switch_product(self, product: dict):
         """切换产品：更新顶部状态栏的「当前产品」标签窗体。"""
         self.current_product = product
@@ -1942,7 +2182,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _prod_display_model(product: dict) -> str:
-        """顶部信息栏「产品型号」窗体内容：优先自定义显示名，缺省回退默认型号。"""
+        """顶部信息栏「封装规格」窗体内容：优先自定义显示名，缺省回退默认型号。"""
         if not product:
             return ""
         return (product.get("custom_model_display") or "").strip() or product.get("product_model", "") or ""
@@ -2030,6 +2270,20 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._align_header_buttons()
         self._place_nav_badges()
+        self._sync_debug_right_width()
+
+    def _sync_debug_right_width(self):
+        """窗口尺寸变化时，让相机调试界面右栏宽度/卡片高度继续与生产界面一致。"""
+        prod = getattr(self, "production", None)
+        stack = getattr(self, "stack", None)
+        if prod is None or stack is None:
+            return
+        cur = stack.currentWidget()
+        w = getattr(prod, "_stats_col_w", 0)
+        if w and hasattr(cur, "set_right_width"):
+            cur.set_right_width(w)
+        if hasattr(cur, "set_right_height"):
+            cur.set_right_height()
 
 
 def run(splash=None):
@@ -2039,6 +2293,12 @@ def run(splash=None):
     _set_windows_app_id()
     font = QFont("Microsoft YaHei", 10)
     app.setFont(font)
+    # 全局崩溃防护（兜底）：Qt 槽内未捕获异常写盘 + 非模态提示，不再直接闪退
+    try:
+        from crash_guard import install as _install_crash_guard
+        _install_crash_guard(app)
+    except Exception:
+        pass
     window = MainWindow(splash=splash)
     # 应用级图标：主窗口与各弹窗统一，任务栏图标更可靠
     app.setWindowIcon(window._app_icon)
@@ -2048,4 +2308,6 @@ def run(splash=None):
             splash.finish(window)
         except Exception:
             pass
+    # 启动引导：非超级管理员且未完成新手引导的用户强制学习（2026-12-10 需求）
+    QTimer.singleShot(0, window.maybe_start_onboarding)
     sys.exit(app.exec())

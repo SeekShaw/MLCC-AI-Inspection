@@ -549,6 +549,15 @@ class UserManager:
         self.notify_user_changed()
         return True, "保存成功。"
 
+    def set_user_onboarded(self, username: str, value: bool = True) -> bool:
+        """记录/清除某用户是否已完成「软件使用入门学习」（持久化到 users.json）。"""
+        user = self.get_user(username)
+        if user is None:
+            return False
+        user["onboarded"] = bool(value)
+        self.save()
+        return True
+
     def delete_user(self, username: str) -> tuple[bool, str]:
         if username == "admin":
             return False, "超级管理员账号不可删除。"

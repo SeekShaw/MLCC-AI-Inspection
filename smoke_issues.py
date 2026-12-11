@@ -18,6 +18,7 @@ _TMP_ALARM = os.path.join(_TMP_CFG_DIR, "alarm_config.json")
 # 故一并指向临时目录（迁移源为空）。
 os.environ["ECV_CONFIG_DIR"] = _TMP_CFG_DIR
 os.environ["APPDATA"] = _TMP_CFG_DIR
+os.environ["ECV_CRASH_LOG"] = os.path.join(_TMP_CFG_DIR, "crash.log")
 _CFG_GUARD = {}
 for _cfg_name in ("shift_defaults.json", "alarm_config.json"):
     _gp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", _cfg_name)
@@ -33,6 +34,10 @@ _ac_paths._config_path = lambda: _TMP_ALARM      # 报警设置配置 → 临时
 from production_view import ProductionView
 
 app = QApplication([])
+# 全局崩溃防护（2026-12-10 需求）：Qt 槽内未捕获异常改为写盘 + 非模态提示，
+# 不再让进程 fail-fast（事件日志中的 0xc0000409 / Qt6Core.dll 闪退）
+import crash_guard as _crash_guard
+_crash_guard.install(app)
 pv = ProductionView(user_manager=None)
 # 2026-11-17：主视图按**真实窗口宽度**（1920×900，与主程序一致）渲染。
 # 原因：离屏环境下控件默认尺寸仅 642px，设备状态面板会被布局压缩到内容宽以下，
@@ -48,6 +53,31 @@ def check(cond, msg):
     print(("PASS" if cond else "FAIL"), "-", msg)
     if not cond:
         ok = False
+
+
+
+# ============ 2026-12-10 需求：全局崩溃防护（Qt 槽异常不再闪退）============
+def _slot_boom():
+    raise RuntimeError("smoke-slot-error")
+
+
+QTimer.singleShot(0, _slot_boom)
+app.processEvents()
+_crash_log_path = _crash_guard.log_path()
+_crash_text = ""
+if os.path.exists(_crash_log_path):
+    _crash_text = open(_crash_log_path, encoding="utf-8").read()
+check("smoke-slot-error" in _crash_text and "RuntimeError" in _crash_text,
+      "崩溃防护: Qt 槽/定时器里的未捕获异常写入 crash.log（进程继续运行）")
+check(_crash_guard._installed and sys.excepthook is not sys.__excepthook__,
+      "崩溃防护: 已安装自定义 sys.excepthook 与 Qt 消息处理器")
+_src_mainb = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/main_b.py", encoding="utf-8").read()
+check("crash_guard.install" in _src_mainb,
+      "崩溃防护: 打包入口创建窗口前安装异常钩子")
+for _cb in list(_crash_guard._boxes):
+    _cb.close()
+_crash_guard._boxes.clear()
+
 
 def _spacer_before_widget(layout, widget):
     """检查 layout 中某 widget 之前是否存在 spacer（用于确认按钮被 stretch 推到右侧）。"""
@@ -111,6 +141,8 @@ kpi_rechk = int(kpi["重检数"])
 print(f"    运行后快照: 总数={total} 良率={yld:.2f}% 不良率={bad_rate:.2f}% "
       f"重检率={rechk_rate:.2f}% 重检数={kpi_rechk}")
 check(95.0 <= yld <= 97.0, f"问题3/2: 良率在 95~97% ({yld:.2f}%)")
+check(int(kpi["不良品数"]) >= 0,
+      f"问题3/2: 不良品数恒非负（良品+重检不超过总数，实际 {kpi['不良品数']}）")
 check(0.0 <= rechk_rate <= 1.0, f"问题3/2: 重检率在 0~1% ({rechk_rate:.2f}%)")
 check(abs(yld + bad_rate + rechk_rate - 100.0) < 0.5,
       f"问题2: 良率+不良率+重检率≈100% ({yld+bad_rate+rechk_rate:.2f}%)")
@@ -120,7 +152,7 @@ check(d_total == total, f"问题2: 环形图各段和=总数 ({d_total} vs {tota
 
 # ============ 问题2：详情表 重检数之和 == KPI 重检数 ============
 rows = pv._reject_detail_view._rows
-check(len(rows) == 8, f"问题2: 详情表 8 行 (实际 {len(rows)})")
+check(len(rows) == 6, f"问题2: 详情表 6 行（相机7/相机8 已隐藏，实际 {len(rows)}）")
 detail_rechk_sum = sum(int(r[6]) for r in rows)
 print(f"    详情表重检数之和={detail_rechk_sum}  KPI重检数={kpi_rechk}")
 check(abs(detail_rechk_sum - kpi_rechk) <= 5,
@@ -255,7 +287,7 @@ check(pv._idle_timer.isActive() == False,
       "请求1: 停止后待机定时器未启动（不再刷新）")
 # 3) 显示的详情表数据保持（未被清空/未回退静态示例）
 rows_after = list(pv._reject_detail_view._rows)
-check(rows_after == rows_before and len(rows_after) == 8,
+check(rows_after == rows_before and len(rows_after) == 6,
       "请求1: 停止后详情表数据保持显示（未清空）")
 # 4) 停止后即便内部累计继续增长，显示数据也保持不变（确认不刷新）
 for _ in range(40):
@@ -294,14 +326,14 @@ app.processEvents()
 check(hasattr(pv3, "_reject_detail_view"),
       "详情: 生产运行界面含剔除详情表 RejectDetailView")
 rows3 = pv3._reject_detail_view._rows
-check(len(rows3) == 8, f"详情: 待机示例态下详情表 8 行（实际 {len(rows3)}）")
+check(len(rows3) == 6, f"详情: 待机示例态下详情表 6 行（相机7/8 已隐藏，实际 {len(rows3)}）")
 check(all(len(r) == 7 for r in rows3),
       "详情: 每行含 7 字段（相机+良品率+总数+良品数+不良1+不良2+重检）")
 # 切换时段后示例数据联动刷新（详情仍非空）
 pv3._set_period("白班")
 app.processEvents()
 rows3b = pv3._reject_detail_view._rows
-check(len(rows3b) == 8, f"详情: 切换时段后详情表仍 8 行（实际 {len(rows3b)}）")
+check(len(rows3b) == 6, f"详情: 切换时段后详情表仍 6 行（实际 {len(rows3b)}）")
 pv3._reset_live(); pv3._playing = False
 
 # ============ 功能验证：调试界面 StatsPanel 实时镜像生产运行界面 ============
@@ -317,9 +349,9 @@ check(getattr(dv.stats_panel, "_mirror_owner", None) is pv3,
       "生产信息: stats_panel 镜像源指向生产运行界面（单一数据源）")
 check(getattr(dv.stats_panel, "_live", False) is True,
       "生产信息: 镜像模式已开启（begin_mirror 置 _live）")
-# 待机态：调试界面生产详情应与生产运行界面一致（各相机 8 行示例数据）
+# 待机态：调试界面生产详情应与生产运行界面一致（可见 6 路相机示例数据）
 drows = dv.stats_panel._reject_detail_view._rows
-check(len(drows) == 8, f"生产信息: 待机态调试界面详情表 8 行（实际 {len(drows)}）")
+check(len(drows) == 6, f"生产信息: 待机态调试界面详情表 6 行（实际 {len(drows)}）")
 check(all(len(r) == 7 for r in drows), "生产信息: 详情每行 7 字段")
 # 环形图数据同源（与生产运行界面待机示例一致）
 prod_donut = [tuple(x) for x in pv3.get_display_snapshot()["donut"]]
@@ -331,8 +363,8 @@ dv.stats_panel.tick_live(); app.processEvents()
 prod_donut2 = [tuple(x) for x in pv3.get_display_snapshot()["donut"]]
 dbg_donut2 = dv.stats_panel.stat_datasets.get("按剔除口统计", [])
 check(dbg_donut2 == prod_donut2, "生产信息: 切换时段后调试界面镜像同步更新")
-check(len(dv.stats_panel._reject_detail_view._rows) == 8,
-      "生产信息: 切换时段后调试界面详情表仍 8 行")
+check(len(dv.stats_panel._reject_detail_view._rows) == 6,
+      "生产信息: 切换时段后调试界面详情表仍 6 行")
 # 调试界面底部统计方式按钮同样右对齐
 check(_spacer_before_widget(dv.stats_panel._stats_btn_row,
                             dv.stats_panel.stat_mode_buttons["按剔除口统计"]),
@@ -735,11 +767,11 @@ check("_open_defect_images" in src_app and "DefectImageWindow" in src_app,
       "底部信息栏: 「缺陷图查看」点击打开 DefectImageWindow 窗口")
 from defect_image_window import DefectImageWindow as _DIW
 _diw = _DIW()
-# 现口径：8 工位 × (6 NG + 3 OK + 2 RST) = 88 张，判定与剔除口对应
-check(len(_diw._all_items) == 88,
-      f"缺陷图查看: 生成 8 工位 × 11 张 = 88 张图像（实际 {len(_diw._all_items)}）")
-check(len({it["camera"] for it in _diw._all_items}) == 8,
-      "缺陷图查看: 图像覆盖全部 8 个工位相机")
+# 相机7/相机8 隐藏后：6 工位 × (6 NG + 3 OK + 2 RST) = 66 张，判定与剔除口对应
+check(len(_diw._all_items) == 66,
+      f"缺陷图查看: 生成 6 工位 × 11 张 = 66 张图像（实际 {len(_diw._all_items)}）")
+check(len({it["camera"] for it in _diw._all_items}) == 6,
+      "缺陷图查看: 图像覆盖 6 个可见工位相机（相机7/8 已隐藏）")
 check(all(it.get("defect") and it.get("time")
           and it.get("result") in ("OK", "NG1", "NG2", "RST")
           for it in _diw._all_items),
@@ -967,7 +999,7 @@ try:
 except Exception as e:
     check(False, f"设备状态卡片: start/stop_playback 异常 {e}")
 
-# —— 2026-10-09 新需求：「玻璃清洁」左侧新增「模拟生产」按钮 ——
+# —— 2026-12-10 需求：模拟生产按钮无需弹窗设置，直接读取 output/assets 照片 ——
 check(isinstance(getattr(pv, "_btn_simulate", None), _QPushButton),
       "设备状态卡片: 存在「模拟生产」按钮")
 check(pv._btn_simulate.text() == "模拟生产",
@@ -980,41 +1012,126 @@ _gc_x = pv._btn_glass_clean.mapTo(status_panel,
 check(_sim_x < _gc_x,
       f"设备状态卡片: 「模拟生产」位于「玻璃清洁」左侧"
       f"（模拟生产 x={_sim_x} / 玻璃清洁 x={_gc_x}）")
-# 停止态可点击；生产运行态置灰不可点击；停止后恢复
-check(pv._btn_simulate.isEnabled(),
-      "设备状态卡片: 停止态下「模拟生产」按钮可点击")
+# 停止态显示可点击；生产运行态隐藏；停止后重新显示
+check(not pv._btn_simulate.isHidden() and pv._btn_simulate.isEnabled(),
+      "设备状态卡片: 停止态下「模拟生产」按钮显示且可点击")
 try:
     pv.start_playback()
-    check(not pv._btn_simulate.isEnabled(),
-          "设备状态卡片: 生产运行态下「模拟生产」按钮置灰不可点击")
-    check(_styles_m.COLORS["text_secondary"] in pv._btn_simulate.styleSheet(),
-          "设备状态卡片: 生产运行态下「模拟生产」按钮为置灰样式"
-          f"（色值 {_styles_m.COLORS['text_secondary']}）")
+    check(pv._btn_simulate.isHidden(),
+          "设备状态卡片: 生产运行态下「模拟生产」按钮隐藏")
     pv.stop_playback()
-    check(pv._btn_simulate.isEnabled(),
-          "设备状态卡片: 停止后「模拟生产」按钮恢复可点击")
+    check(not pv._btn_simulate.isHidden(),
+          "设备状态卡片: 停止后「模拟生产」按钮重新显示")
 except Exception as e:
-    check(False, f"设备状态卡片: 模拟生产按钮状态切换异常 {e}")
+    check(False, f"设备状态卡片: 模拟生产按钮显隐切换异常 {e}")
 
-# 模拟生产设置窗口：开关默认关闭 + 8 路相机路径 + 底部提示
-import simulate_config as _simcfg_m
-check(_simcfg_m.default_cfg()["enabled"] is False,
-      "模拟生产: 配置默认开关为关闭")
-check(len(_simcfg_m.CAM_NAMES) == 8,
-      f"模拟生产: 共 8 路相机 (实际 {len(_simcfg_m.CAM_NAMES)})")
-from nav_dialogs import SimulateProductionDialog as _SimDlg
-_sdlg = _SimDlg(pv)
+# 模拟生产：路径写死为 output/assets，6 路相机均能归集到照片
+_sim_dir = pv._sim_assets_dir()
+check(os.path.basename(_sim_dir) == "assets"
+      and os.path.normpath(_sim_dir).split(os.sep)[-2] == "output",
+      f"模拟生产: 照片目录默认写死为 output/assets (实际 {_sim_dir})")
+_sim_map = pv._collect_sim_photos()
+check(isinstance(_sim_map, dict) and len(_sim_map) == 6
+      and all(_sim_map.get(c) for c in _sim_map),
+      f"模拟生产: 6 路相机均按文件名归集到照片"
+      f"（实际 {[(k, len(v)) for k, v in _sim_map.items()] if isinstance(_sim_map, dict) else _sim_map}）")
+check(all(os.path.splitext(p)[1].lower()
+          in (".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp")
+          for v in _sim_map.values() for p in v),
+      "模拟生产: 归集到的均为图片文件")
+# 运行一遍：装载 -> 节拍推进（统计累计）-> 自动结束
+_sim_sub = {k: v[:3] for k, v in _sim_map.items()}
+check(pv._start_simulation(_sim_sub),
+      "模拟生产: 照片可装载并开始模拟生产")
+check(pv.is_simulating() and pv._btn_simulate.isHidden(),
+      "模拟生产: 运行中状态生效且「模拟生产」按钮隐藏")
+check(len(getattr(pv, "_sim_cams", [])) == 6
+      and all(n >= 1 for _c, n in pv._sim_cams),
+      "模拟生产: 6 路相机同时装载照片")
+_live_before = pv._live_total
+pv._on_sim_tick()
+check(pv._live_total - _live_before >= 1000,
+      f"模拟生产: 每张照片按批量计入正常累计（{_live_before} -> {pv._live_total}）")
+pv._refresh_live_stats_ui()
+_rej_rows = pv._reject_detail_view._rows
+_dfd_rows = pv.defect_stats_view._aggregated_rows()
+check(len(_rej_rows) == 6 and sum(int(r[2]) for r in _rej_rows) > 0,
+      f"模拟生产: 「按剔除口统计 → 详情」有 6 路相机示例数据"
+      f"（实际 {[(r[0], r[2]) for r in _rej_rows]}）")
+check(sum(r[4] + r[5] for r in _dfd_rows) > 0
+      and any(r[4] + r[5] > 0 for r in _dfd_rows),
+      f"模拟生产: 「按缺陷项统计 → 详情」有非零缺陷示例数据"
+      f"（缺陷合计 {sum(r[4] + r[5] for r in _dfd_rows)}，"
+      f"行数 {len(_dfd_rows)}，总数 {pv._live_total}，"
+      f"不良 {pv._live_bad:.1f}，"
+      f"缺陷权重和 {sum(sum(_v.values()) for _v in pv._live_defects.values()):.1f}）")
+pv._finish_simulation()
+check(not pv.is_simulating() and not pv._btn_simulate.isHidden(),
+      "模拟生产: 运行结束后恢复按钮显示")
+# 2026-12-10 需求：模拟生产结束即停止累计，统计不再自动增加/刷新
+_sim_frozen_total = pv._live_total
+_sim_frozen_rows = list(pv._reject_detail_view._rows)
+from PyQt6.QtTest import QTest as _QTest_sim
+_QTest_sim.qWait(1600)
 app.processEvents()
-check(not _sdlg._enable_sw.isChecked(),
-      "模拟生产窗口: 开关默认为关闭")
-check(len(_sdlg._edits) == 8 and list(_sdlg._edits.keys()) == _simcfg_m.CAM_NAMES,
-      f"模拟生产窗口: 含 8 路相机路径输入框 (实际 {len(_sdlg._edits)})")
-_sim_tips = [l.text() for l in _sdlg.findChildren(QLabel)
-             if "设备启动" in l.text()]
-check(bool(_sim_tips) and "设置完毕后" in _sim_tips[0]
-      and "设备启动" in _sim_tips[0],
-      f"模拟生产窗口: 底部提示「设置完毕后点击设备启动即可模拟生产」(实际 {_sim_tips})")
-_sdlg.close()
+check(not pv._idle_timer.isActive(),
+      "模拟生产: 运行结束后待机示例定时器未启动")
+check(pv._live_total == _sim_frozen_total
+      and list(pv._reject_detail_view._rows) == _sim_frozen_rows,
+      f"模拟生产: 运行结束后统计保持停止（总数 {_sim_frozen_total} -> {pv._live_total}）")
+
+# 2026-12-11 需求：完整一轮模拟生产总数=20000；再次点击自动清零重计
+check(all(len(v) == 21 for v in _sim_map.values()),
+      f"模拟生产: 6 路相机各 21 张照片（实际 {[(k, len(v)) for k, v in _sim_map.items()]}）")
+check(pv._start_simulation(_sim_map),
+      "模拟生产: 再次点击可装载全部照片并重新运行")
+check(pv._live_total == 0
+      and sum(int(r[2]) for r in pv._reject_detail_view._rows) == 0
+      and sum(r[4] + r[5] for r in pv.defect_stats_view._aggregated_rows()) == 0,
+      f"模拟生产: 再次点击自动清零上一轮示例数据（总数 {pv._live_total}）")
+for _ in range(30):
+    if not pv.is_simulating():
+        break
+    pv._on_sim_tick()
+pv._refresh_live_stats_ui()
+check(not pv.is_simulating(), "模拟生产: 完整一轮自动结束")
+check(pv._live_total == 20000,
+      f"模拟生产: 完整一轮总数 20000（21 张照片×1000，实际 {pv._live_total}）")
+check(sum(int(r[2]) for r in pv._reject_detail_view._rows) > 0
+      and sum(r[4] + r[5] for r in pv.defect_stats_view._aggregated_rows()) > 0,
+      "模拟生产: 重新累计后两张详情表恢复非零数据")
+
+# 2026-12-10 修复：停止态「统计清零」后启动生产，详情页不能一直是空表
+pv._toggle_clear()
+app.processEvents()
+check(pv._cleared and not pv._reject_detail_view._rows
+      and pv.defect_stats_view._detail_table.rowCount() == 0,
+      "统计清零: 停止态清零后两张详情表置空")
+try:
+    pv.start_playback()
+    app.processEvents()
+    pv._avg_speed = 11000
+    pv._last_accum_ts = None
+    # 按真实运行节奏累计若干个节拍（单拍约 5 件，抽样可能恰好 0 不良，不能只看一拍）
+    for _ in range(80):
+        pv._last_accum_ts = None
+        pv._accumulate_batch()
+    pv._refresh_live_stats_ui()
+    check(not pv._cleared,
+          "统计清零: 启动生产后退出清零静态态（KPI 与详情统一走实时累计）")
+    _rej_after = pv._reject_detail_view._rows
+    check(len(_rej_after) == 6 and sum(int(r[2]) for r in _rej_after) > 0,
+          f"统计清零: 启动生产后「按剔除口统计 → 详情」恢复显示数据"
+          f"（实际 {[(r[0], r[2]) for r in _rej_after]}）")
+    check(pv.defect_stats_view._detail_table.rowCount() > 0
+          and sum(r[4] + r[5] for r in pv.defect_stats_view._aggregated_rows()) > 0,
+          f"统计清零: 启动生产后「按缺陷项统计 → 详情」恢复显示数据"
+          f"（行数 {pv.defect_stats_view._detail_table.rowCount()}，"
+          f"缺陷合计 {sum(r[4] + r[5] for r in pv.defect_stats_view._aggregated_rows())}）")
+    pv.stop_playback()
+    app.processEvents()
+except Exception as e:
+    check(False, f"统计清零: 清零后启动生产异常 {e}")
 
 # ============ 新需求：料盒卡片取出计时与状态窗体同行（右侧显示），状态窗体收窄 ============
 for _bk in ("OK", "NG1", "NG2", "RST"):
@@ -1530,7 +1647,7 @@ if _report_calls:
     check(_rp == "当前运行", f"生产报表: 时段取自当前统计时段 (实际 {_rp})")
     check(len(_rk) == 7, f"生产报表: 生产汇总含 7 项 KPI (实际 {len(_rk)})")
     check(len(_rd) == 4, f"生产报表: 按剔除口分布含 4 项 (实际 {len(_rd)})")
-    check(len(_rc) >= 8, f"生产报表: 按相机统计含 8 路相机 (实际 {len(_rc)})")
+    check(len(_rc) == 6, f"生产报表: 按相机统计含 6 路相机 (实际 {len(_rc)})")
 else:
     _rk = _rd = _rc = []
 _pvm.open_production_report = _pvm._orig_open_report
@@ -1538,7 +1655,7 @@ _pvm.open_production_report = _pvm._orig_open_report
 from production_view import ProductionReportDialog as _PRD
 _dlg = _PRD(pv, period="当前运行", start="运行开始", end="现在",
             kpi=_rk, donut=_rd, cam_stats=_rc,
-            product={"产品类型": "电容", "产品型号": "0402",
+            product={"产品类型": "电容", "封装规格": "0402",
                      "产品料号": "—", "产品批号": "—"})
 check(_dlg.windowTitle() == "生产报表",
       f"生产报表: 弹窗标题为「生产报表」 (实际 {_dlg.windowTitle()})")
@@ -1564,10 +1681,10 @@ check(_dlg._shift_active == "中班" and _dlg._quick_active is None,
 check(_dlg._sel_start.endswith("16:00:00.") and _dlg._sel_end.endswith("23:59:59."),
       f"生产报表: 中班时间范围 16:00-24:00 (实际 {_dlg._sel_start} ~ {_dlg._sel_end})")
 # (3) 筛选数据四项，示例值取自程序配置
-check(list(_dlg._filter_cbs.keys()) == ["产品类型", "产品型号", "产品料号", "产品批号"],
+check(list(_dlg._filter_cbs.keys()) == ["产品类型", "封装规格", "产品料号", "产品批号"],
       f"生产报表: 筛选数据四项顺序正确 (实际 {list(_dlg._filter_cbs.keys())})")
 check(_dlg._filter_cbs["产品类型"].currentText() == "电容"
-      and _dlg._filter_cbs["产品型号"].currentText() == "0402",
+      and _dlg._filter_cbs["封装规格"].currentText() == "0402",
       "生产报表: 产品类型/型号示例值取自程序配置")
 # (1) 左栏与时间输入框加宽，保证 18 位时间串完整显示
 check(_dlg.LEFT_W >= 300 and _dlg._start_edit.minimumWidth() >= 130,
@@ -1581,8 +1698,8 @@ _close_lay = _close_card.layout() if _close_card is not None else None
 check(_close_lay is not None
       and _close_lay.indexOf(_dlg._close_btn) > _close_lay.indexOf(_dlg._export_btn),
       "生产报表: 「关闭」按钮位于「导出」按钮下方")
-check(len(_dlg._cam_item_layouts) == 8,
-      f"生产报表: 中栏 8 路相机检测项卡片 (实际 {len(_dlg._cam_item_layouts)})")
+check(len(_dlg._cam_item_layouts) == 6,
+      f"生产报表: 中栏 6 路相机检测项卡片 (实际 {len(_dlg._cam_item_layouts)})")
 _cam_lay = _dlg._cam_item_layouts[0]
 _cam_items = sum(1 for i in range(_cam_lay.count())
                  if _cam_lay.itemAt(i).widget() is not None)
@@ -1649,7 +1766,7 @@ _app.MainWindow._open_production_report(_NavStub(pv))
 check(len(_nav_calls) == 1, "生产报表: 导航入口经生产运行界面打开报表（真实路径）")
 if _nav_calls:
     _np, _nk, _nd, _nc = _nav_calls[0]
-    check(_np == "当前运行" and len(_nk) == 7 and len(_nd) == 4 and len(_nc) >= 8,
+    check(_np == "当前运行" and len(_nk) == 7 and len(_nd) == 4 and len(_nc) == 6,
           f"生产报表: 导航入口数据与「导出」一致 "
           f"(时段={_np}, KPI={len(_nk)}, 剔除口={len(_nd)}, 相机={len(_nc)})")
 _pvm.open_production_report = _real_open
@@ -2194,6 +2311,78 @@ check("idle_confirm_cb" in _inspect.getsource(_pvm.ProductionView.open_scan_both
 check("confirm_if_idle" in _inspect.getsource(
       __import__("debug_view").TargetLocationContent._on_param_setting),
       "空闲确认: 调试界面「参数设置」入口接入确认")
+# 新手引导目标解析：动作目标都必须框在真实主窗口控件上（而非回退到窗口内按钮）
+from nav_dialogs import (OnboardingDialog as _OBD_T, ONBOARD_STEPS as _OBS_T,
+                         OnboardSpotlight as _SpotT)
+_ob_t = _OBD_T(_mw, must_learn=False)
+
+def _rt_ok(key):
+    t = _ob_t._resolve_target(key)
+    if t is None:
+        return False
+    if callable(t) and not isinstance(t, _QWidget):
+        try:
+            return _SpotT._rect_of(t()) is not None
+        except Exception:
+            return False
+    return True
+
+_skip_t = ("manage_row", "manage_switch", "nav_cam1", "cell_nominal",
+           "cell_upper", "cell_lower", "btn_log_toggle")
+# 运行日志卡默认收起：临时展开后再校验日志相关目标
+_mw.production.set_log_card_visible(True, persist=False)
+app.processEvents()
+_miss_t = [_ky for _st in _OBS_T for _lb, _ky, _md in _st["actions"]
+           if _ky not in _skip_t and not _rt_ok(_ky)]
+check(not _miss_t,
+      f"新手引导: 生产界面上的目标都能框在真实控件位置（缺失 {_miss_t}）")
+check(_mw.btn_log_toggle.isHidden() or _rt_ok("btn_log_toggle"),
+      "新手引导: 「运行日志展开」切换按钮可被框选（有权限时）")
+_mw.production.set_log_card_visible(False, persist=False)
+app.processEvents()
+_mw.switch_page(0)
+app.processEvents()
+check(_rt_ok("nav_cam1"),
+      "新手引导: 左侧「相机1（上表面）」导航按钮可被框选（按 cam_start 定位）")
+_mw._open_manage_product_for_guide()
+app.processEvents()
+check(_rt_ok("manage_row") and _rt_ok("manage_switch"),
+      "新手引导: 第 2 步打开「管理产品」后能框选列表行与「切换产品」")
+_mw._onboard_manage_dlg.close()
+app.processEvents()
+_mw._onboard_manage_dlg = None
+_mw.switch_page(_mw.cam_start)
+app.processEvents()
+check(_rt_ok("nav_production") and all(_rt_ok(k) for k in
+      ("cell_nominal", "cell_upper", "cell_lower")),
+      "新手引导: 第 4 步进入相机1 调试页后能框选标称值/规格上下限单元格")
+_mw.switch_page(0)
+app.processEvents()
+# 2026-12-10 修复：点击高亮框后必须继续显示下一个目标（此前 emit 后再 hide 会把
+# 下一个框立即隐藏，左侧导航栏等后续目标永远看不到、点不到）
+from PyQt6.QtTest import QTest as _QTest_t
+_ob_t.show()
+app.processEvents()
+_ob_t._render()
+app.processEvents()
+_sp_t = _ob_t._spotlight
+check(_sp_t is not None and _sp_t.isVisible() and _sp_t._rect is not None,
+      "新手引导: 第 1 步首个目标（顶部信息栏）显示高亮框")
+_QTest_t.mouseClick(_sp_t, _Qt.MouseButton.LeftButton, pos=_sp_t.rect().center())
+app.processEvents()
+_next_t = _ob_t._current_action()
+check(_next_t is not None and _next_t[1] == "nav_bar",
+      f"新手引导: 点击「顶部信息栏」后推进到左侧导航栏 (实际 {_next_t})")
+check(_sp_t.isVisible() and _sp_t._rect is not None,
+      "新手引导: 推进到下一目标后高亮框保持显示（左侧导航栏可框选、可点击）")
+_QTest_t.mouseClick(_sp_t, _Qt.MouseButton.LeftButton, pos=_sp_t.rect().center())
+app.processEvents()
+_next_t2 = _ob_t._current_action()
+check(_next_t2 is not None and _next_t2[1] == "footer" and _sp_t.isVisible(),
+      f"新手引导: 继续点击左侧导航栏后推进到底部信息栏且框保持显示 (实际 {_next_t2})")
+_ob_t.close()
+_ob_t.deleteLater()
+
 _mw.hide()
 # 保持引用、不销毁：离屏环境下销毁 MainWindow（内含大量定时器/子视图）易触发崩溃
 _MW_KEEPALIVE = _mw
@@ -3081,7 +3270,7 @@ from styles import COLORS as _COLORS
 _orange = _COLORS["accent_orange"]
 _label_styles = {lb.text(): lb.styleSheet() for lb in _npd2.findChildren(QLabel)}
 check(_orange in _label_styles.get("1.产品类型：", "")
-      and _orange in _label_styles.get("2.产品型号：", "")
+      and _orange in _label_styles.get("2.封装规格：", "")
       and _orange in _label_styles.get("3.输入产品尺寸", ""),
       f"新建产品: 产品类型/型号标签改为橙色，与第3项颜色一致 (期望 {_orange})")
 _npd2._product_combos["product_model"].setCurrentText("0402")
@@ -3222,9 +3411,9 @@ check(_ref._tables["MLCC电容"].rowCount() == 8 and _ref._tables["MLCC电容"].
       and _ref._tables["晶振"].rowCount() == 7,
       "产品尺寸参考: 电容8行×12列/电阻7行×11列/电感8行×10列/晶振7行")
 _ref.deleteLater()
-# 窗口高度自适应（远小于旧的 820，且底部按钮完整可见）
-check(_npd5.height() <= 620 and _npd5.height() >= 500,
-      f"新建产品: 窗口高度按内容自适应 (实际 {_npd5.height()}, 原 820)")
+# 窗口高度自适应：MLCC 三项紧凑排布后高度明显低于旧的 768 / 820
+check(_npd5.height() <= 600 and _npd5.height() >= 450,
+      f"新建产品: 窗口高度按内容自适应（MLCC 三项紧凑排布）(实际 {_npd5.height()}, 原 820)")
 _npd5.show()
 _win_bottom = _npd5.mapToGlobal(_npd5.rect().bottomRight()).y()
 _btn_bottom = _npd5.action_btn.mapToGlobal(_npd5.action_btn.rect().bottomRight()).y()
@@ -3527,11 +3716,67 @@ check(_npdE.product_length == "1.23" and _npdE.product_length_lower_tol == "-0.1
 # (3) 向导布局：自定义行紧跟对应选择行
 _labE = [lb.text() for lb in _npdE.findChildren(_QLabel2)]
 _ordE = [_labE.index(t) for t in ("1.产品类型：", "产品类型（自定义）",
-                                   "2.产品型号：", "产品型号（自定义）",
-                                   "产品描述：", "3.输入产品尺寸")]
+                                   "2.封装规格：", "封装规格（自定义）",
+                                   "产品描述：", "容值：", "电压：", "材料：",
+                                   "3.输入产品尺寸")]
 check(_ordE == sorted(_ordE),
-      f"向导布局: 自定义行紧跟对应选择行（类型→类型自定义→型号→型号自定义→描述→尺寸） "
+      f"向导布局: 自定义行紧跟对应选择行（类型→类型自定义→封装规格→封装规格自定义→描述→容值/电压/材料→尺寸） "
       f"(实际顺序 {_ordE})")
+# 2026-12-11 需求：MLCC（电容）类型显示容值/电压/材料，非 MLCC 隐藏
+_npdE._product_combos["product_type"].setCurrentText("电容")
+check(all(not w.isHidden() for w in _npdE._mlcc_rows),
+      "新建产品: 电容(MLCC)类型下容值/电压/材料输入行显示")
+check([_npdE._cap_unit_combo.itemText(i) for i in range(_npdE._cap_unit_combo.count())]
+      == ["pF", "nF", "uF"],
+      "新建产品: 容值输入框右侧单位下拉为 pF/nF/uF")
+check([_npdE._material_combo.itemText(i) for i in range(_npdE._material_combo.count())]
+      == ["", "COG", "X8R", "X7R", "X7T", "X5R", "X6S", "Y5V", "Z5U"],
+      "新建产品: 材料下拉含 COG/X8R/X7R/X7T/X5R/X6S/Y5V/Z5U")
+_npdE._custom_edits["custom_capacitance_display"].setText("10")
+_npdE._cap_unit_combo.setCurrentText("nF")
+_npdE._custom_edits["custom_voltage_display"].setText("25")
+_npdE._material_combo.setCurrentText("X7R")
+check((_npdE.custom_capacitance_display, _npdE.custom_capacitance_unit,
+       _npdE.custom_voltage_display, _npdE.custom_material_display)
+      == ("10", "nF", "25", "X7R")
+      and _npdE._custom_edits["custom_material_display"].text() == "X7R",
+      "新建产品: 容值单位下拉、电压 V、材料下拉回填输入框均生效")
+_npdE._custom_edits["custom_material_display"].setText("自定义材料")
+check(_npdE.custom_material_display == "自定义材料",
+      "新建产品: 材料输入框仍可不使用下拉直接自定义输入")
+_npdE._product_combos["product_type"].setCurrentText("电阻")
+check(all(w.isHidden() for w in _npdE._mlcc_rows),
+      "新建产品: 非 MLCC 产品类型隐藏容值/电压/材料输入行")
+_npdE._custom_edits["custom_type_display"].setText("MLCC")
+check(all(not w.isHidden() for w in _npdE._mlcc_rows),
+      "新建产品: 自定义类型含 MLCC 时重新显示三个输入行")
+# 新建/编辑/拷贝三处都持久化 MLCC 自定义字段；管理表可见
+_mlcc_fields = ("custom_capacitance_display", "custom_capacitance_unit",
+                "custom_voltage_display", "custom_material_display")
+check(all(f'dlg.{f}' in _src_app_npd and f'dlg.{f}' in _src_pmd_npd
+          for f in _mlcc_fields),
+      "产品持久化: 新建/编辑均写入 MLCC 容值/单位/电压/材料字段")
+check(all((f'src.get("{f}", "")' in _src_pmd_npd
+           or f'src.get("{f}", "uF")' in _src_pmd_npd) for f in _mlcc_fields),
+      "产品持久化: 拷贝产品保留 MLCC 容值/单位/电压/材料字段")
+_npd_old = _NPD(None, edit_product={
+    "product_type": "电容", "custom_capacitance_display": "10uF",
+    "custom_voltage_display": "25V", "custom_material_display": "X5R"})
+check((_npd_old.custom_capacitance_display, _npd_old.custom_capacitance_unit,
+       _npd_old.custom_voltage_display) == ("10", "uF", "25"),
+      "编辑产品: 旧配方的 10uF/25V 拆成数值与单位，兼容历史数据")
+_npd_old.deleteLater()
+_pm_hdr_dlg = ProductManagerDialog([{
+    "product_type": "电容", "custom_capacitance_display": "10",
+    "custom_capacitance_unit": "nF", "custom_voltage_display": "25",
+    "custom_material_display": "X7R"}])
+_pm_hdr = [_pm_hdr_dlg.table.horizontalHeaderItem(i).text() for i in range(9)]
+check(_pm_hdr == ["创建时间", "产品类型", "封装规格", "产品类型（自定义）",
+                  "封装规格（自定义）", "产品描述", "容值", "电压", "材料"],
+      f"产品管理: 表头已改为封装规格并新增容值/电压/材料列 (实际 {_pm_hdr})")
+check([_pm_hdr_dlg.table.item(0, i).text() for i in (6, 7, 8)] == ["10nF", "25V", "X7R"],
+      "产品管理: 容值/电压列展示数值+单位、材料列展示下拉回填值")
+_pm_hdr_dlg.deleteLater()
 # (4) 参考表列头：与数据同号 10px、加粗异色；放不下自动换行（不截断）
 _refE = _PSRD(None)
 _refE.show()
@@ -3717,8 +3962,9 @@ from flow_design import FlowDesignPage as _FDP, FlowDocument as _FDoc, \
 _fp = getattr(dv, "_flow_page", None)
 check(isinstance(_fp, _FDP), "流程设计: 调试界面含「检测流程设计」子页面")
 check(dv._target_tabs.tabText(0) == "检测流程设计"
-      and dv._target_tabs.tabText(1) == "产品目标搜索",
-      "流程设计: 子页面位于「产品目标搜索」左侧（第 0 个标签）")
+      and dv._target_tabs.tabText(1) == "产品目标搜索"
+      and dv._target_tabs.count() == 4,
+      "流程设计: 4 个页签使用完整页名称，且位于「产品目标搜索」左侧（第 0 个标签）")
 check(len(_fp.toolbox.categories()) == 13
       and sum(c for _, c in _TB) > 100,
       f"流程设计: 工具箱含 {len(_TB)} 个分类（与参考图一致）")
@@ -3908,11 +4154,11 @@ check(_isd._quality.value() == 100,
 from production_view import CAMERA_NAMES as _cams_smoke
 from PyQt6.QtWidgets import QCheckBox as _QCB2
 _cbs2 = _isd.findChildren(_QCB2)
-check(not hasattr(_isd, "_cam_combo") and len(_cbs2) == len(list(_cams_smoke))
-      and _isd._cam_checked() == list(_cams_smoke),
-      f"图片保存: 相机工位复选框平铺（非下拉）且默认全部勾选 (实际 {_isd._cam_checked()})")
+check(not hasattr(_isd, "_cam_combo") and len(_cbs2) == 6
+      and _isd._cam_checked() == list(_cams_smoke)[:6],
+      f"图片保存: 相机工位复选框平铺为可见 6 路且默认全部勾选 (实际 {_isd._cam_checked()})")
 _cbs2[0].setChecked(False)
-check(_isd._cam_checked() == list(_cams_smoke)[1:],
+check(_isd._cam_checked() == list(_cams_smoke)[1:6],
       f"图片保存: 相机工位可逐个取消勾选 (实际 {_isd._cam_checked()})")
 _cbs2[0].setChecked(True)
 
@@ -5299,11 +5545,35 @@ check(_mw._func_nav["model_training"].isHidden()
       "权限显隐: 无权限导航隐藏")
 check(not _mw.btn_start.isHidden(), "权限显隐: 有权限按钮保持显示")
 check((not _mw.production.panels[3].isHidden()) == _mw._can("production_report")
-      and (not _mw.production.panels[4].isHidden()) == _mw._can("log_manage"),
-      "权限显隐: 生产界面统计/日志内容可见性 == 当前用户权限")
-check((not _mw.debug_views[0].stats_card.isHidden()) == _mw._can("production_report")
-      and (not _mw.debug_views[0]._run_log.isHidden()) == _mw._can("log_manage"),
-      "权限显隐: 调试界面统计/日志内容可见性 == 当前用户权限")
+      and (not _mw.production.panels[4].isHidden())
+      == (_mw._can("log_manage") and _mw.production._log_card_visible),
+      "权限显隐: 生产界面统计内容 == production_report 权限；运行日志卡还需"
+      "「展开/隐藏」偏好为展开（默认收起）")
+check(_mw.debug_views[0].stats_card.isHidden()
+      and _mw.debug_views[0]._run_log.isHidden()
+      and (not _mw.production.panels[3].isHidden()) == _mw._can("production_report")
+      and (not _mw.production.panels[4].isHidden())
+      == (_mw._can("log_manage") and _mw.production._log_card_visible),
+      "权限显隐: 调试界面独立统计卡/日志视图始终隐藏；共享统计卡按 production_report、"
+      "共享运行日志卡按 log_manage 权限 + 展开偏好显隐")
+# 运行日志卡：有权限 + 偏好展开 → 显示；无权限 → 即使偏好展开也隐藏
+_mw._set_current_user(_adm_u)
+_mw.production.set_log_card_visible(True, persist=False)
+_mw._apply_permissions()
+check(not _mw.production.panels[4].isHidden()
+      and not _mw.btn_log_toggle.isHidden(),
+      "权限显隐: 超管展开运行日志后卡片显示、底部切换按钮可见")
+_mw._set_current_user(_op_u)
+# 设备操作员默认有 log_manage：临时收回后再验证「无权限即使偏好展开也隐藏」
+_op_log_bak = _mw.user_manager.category_permissions["设备操作员"].get("log_manage", True)
+_mw.user_manager.category_permissions["设备操作员"]["log_manage"] = False
+_mw.production.set_log_card_visible(True, persist=False)
+_mw._apply_permissions()
+check(_mw.production.panels[4].isHidden() and _mw.btn_log_toggle.isHidden(),
+      "权限显隐: 无 log_manage 权限时即使偏好展开也隐藏日志卡与切换按钮")
+_mw.user_manager.category_permissions["设备操作员"]["log_manage"] = _op_log_bak
+_mw.production.set_log_card_visible(False, persist=False)
+_mw._apply_permissions()
 _ttabs = getattr(_mw.debug_views[0], "_target_tabs", None)
 check(_ttabs is not None
       and _ttabs.isTabVisible(0) == _mw._can("flow_design")
@@ -5533,26 +5803,23 @@ check(_PDEF["设备工程师"]["simulate_production"]
       == _PDEF["设备工程师"]["run_settings"],
       "权限细分兼容: 模拟生产默认继承运行设置权限")
 
-# 「模拟生产」按钮文案状态机：未运行/模拟生产中/模拟生产结束/正常生产中
+# 「模拟生产」按钮显隐状态机：停止显示 / 生产运行隐藏 / 模拟生产中隐藏（2026-12-10）
 _pv = _mw.production
-_orig_sim, _orig_play = _pv._sim_run, _pv._playing
-_pv._sim_run, _pv._playing = True, True
-_pv._refresh_simulate_btn_label()
-check(_pv._btn_simulate.text() == "模拟生产中",
-      "模拟生产按钮: 模拟生产运行中显示「模拟生产中」")
-_pv._on_sim_end_timeout()
-check(_pv._btn_simulate.text() == "模拟生产结束",
-      "模拟生产按钮: 批次完成后转「模拟生产结束」")
-_pv._sim_run = False
-_pv._refresh_simulate_btn_label()
-check(_pv._btn_simulate.text() == "正常生产中",
-      "模拟生产按钮: 正常生产显示「正常生产中」")
+_orig_sim, _orig_play = _pv._simulating, _pv._playing
+_pv._playing, _pv._simulating = True, False
+_pv._refresh_simulate_btn()
+check(_pv._btn_simulate.isHidden(),
+      "模拟生产按钮: 生产运行中隐藏")
 _pv._playing = False
-_pv._refresh_simulate_btn_label()
-check(_pv._btn_simulate.text() == "模拟生产",
-      "模拟生产按钮: 停止/未运行时恢复默认「模拟生产」")
-_pv._sim_run, _pv._playing = _orig_sim, _orig_play
-_pv._refresh_simulate_btn_label()
+_pv._refresh_simulate_btn()
+check(not _pv._btn_simulate.isHidden(),
+      "模拟生产按钮: 设备停止时显示")
+_pv._simulating = True
+_pv._refresh_simulate_btn()
+check(_pv._btn_simulate.isHidden(),
+      "模拟生产按钮: 模拟生产进行中隐藏")
+_pv._simulating, _pv._playing = _orig_sim, _orig_play
+_pv._refresh_simulate_btn()
 
 # ============ 新需求：检测项批量模式「调试」全局联动；全开 / 全关仅当前工位 ============
 _views_all = list(_mw.debug_views)
@@ -5638,14 +5905,14 @@ _target_dvs = _mw.debug_views[1:]
 _dlg = _dvmod.SyncSchemeDialog(
     None, _src_dv.camera_name, [v.camera_name for v in _target_dvs])
 _cand = [cb.text() for cb in _dlg._checks]
-check(len(_cand) == 7 and _src_dv.camera_name not in _cand
+check(len(_cand) == 5 and _src_dv.camera_name not in _cand
       and all(n in _dvmod.CAMERA_NAMES for n in _cand),
-      "方案同步: 可勾选工位为去掉本工位后的其余 7 个相机工位")
-check(len(_dlg._station_checks) == 8 and _dlg._current_cb is not None
+      "方案同步: 可勾选工位为去掉本工位后的其余 5 个可见相机工位")
+check(len(_dlg._station_checks) == 6 and _dlg._current_cb is not None
       and not _dlg._current_cb.isEnabled()
       and not _dlg._current_cb.isChecked()
       and _src_dv.camera_name in _dlg._current_cb.text(),
-      "方案同步: 共 8 行，当前工位单独一行且禁用不可勾选")
+      "方案同步: 共 6 行（相机7/8 已隐藏），当前工位单独一行且禁用不可勾选")
 check(not any(cb.isChecked() for cb in _dlg._checks)
       and not _dlg._all_cb.isChecked()
       and _dlg.selected_cameras() == [],
@@ -5666,10 +5933,10 @@ check(_dlg._all_cb.isChecked(),
       "方案同步: 手动勾满 7 个工位后「快速全选 / 全部不选」自动勾上")
 _dlg._all_cb.setChecked(False)
 check(_dlg.selected_cameras() == [],
-      "方案同步: 取消快速全选可一次清空全部 7 个目标")
+      "方案同步: 取消快速全选可一次清空全部 5 个目标")
 _dlg._all_cb.setChecked(True)
-check(len(_dlg.selected_cameras()) == 7,
-      "方案同步: 勾选快速全选可一次选中全部 7 个工位")
+check(len(_dlg.selected_cameras()) == 5,
+      "方案同步: 勾选快速全选可一次选中全部 5 个可见工位")
 check(_dlg._ok_btn.text() == "确认"
       and _dlg._all_cb.text() == "快速全选 / 全部不选",
       "方案同步: 按钮为「确认」，全选项为「快速全选 / 全部不选」")
@@ -6214,9 +6481,9 @@ check(_ucb._profile_name_edit.text() == "系统管理员"
       "用户中心: 修改姓名后底栏与输入框即时刷新")
 _ucb.close()
 
-# 5) 主窗口左侧导航底部按钮与底部状态栏同高
-check(_mw._nav_frame.layout().contentsMargins().bottom() == 12,
-      "导航栏: 底部功能按钮组整体上移 12px，与底部状态栏同一高度")
+# 5) 2026-12-10 修订：界面贴边显示，导航栏底部不再预留 12px
+check(_mw._nav_frame.layout().contentsMargins().bottom() == 0,
+      "导航栏: 底部不再预留留白（内容背景贴边显示）")
 
 # apply_permissions 重写（单次 findChildren + 父子索引 DFS）的功能正确性回归：
 # 防止性能优化改坏可见性语义（切换用户卡顿优化不能改变行为）。
@@ -6524,6 +6791,861 @@ check("仅 UI 改善" in (_meta.__doc__ or "")
       and "--ui" in open("build_b.py", encoding="utf-8").read()
       and "bu >= 100" in open("build_b.py", encoding="utf-8").read(),
       "版本号规则: 纯 UI 改善第 4 位递增（满 100 进位第 3 位），构建支持 --ui")
+
+# ============ 2026-12-10 需求①⑤：统计时段新增「近7日」+ 检索后良率趋势页 ============
+from production_view import (PERIOD_DATA as _PD2,
+                             _NEAR7_BATCH_YIELDS as _BATCH7,
+                             _NEAR7_DAY_YIELDS as _DAY7,
+                             _RANGE_BATCH_YIELDS as _RANGE_B,
+                             _RANGE_DAY_YIELDS as _RANGE_D,
+                             _SEARCH_YIELD_TRENDS as _TRENDS2,
+                             PageStack as _PageStack2,
+                             Near7PageNav as _Near7Nav2)
+check("近7日" in _PD2 and _PD2["近7日"]["yield"].endswith("%")
+      and len(_BATCH7) == 14 and len(_DAY7) == 7,
+      "近7日: 时段数据存在，批次 14 点 / 每天 7 点示例良率")
+check(set(_TRENDS2) == {"近7日", "指定时间段"}
+      and len(_RANGE_B) == 10 and len(_RANGE_D) == 5,
+      "良率趋势: 「近7日」与「指定时间段」两种检索结果均有批次/每天趋势数据")
+check(pv.period_cb.findText("近7日") >= 0
+      and dv.stats_panel.period_cb.findText("近7日") >= 0,
+      "近7日: 生产界面与调试镜像时段下拉均含「近7日」选项")
+
+_nav2 = pv._near7_nav
+# 仅切换下拉框（未点「检索」）：不出现批次/每天良率页
+pv.period_cb.blockSignals(True)
+pv.period_cb.setCurrentText("近7日")
+pv.period_cb.blockSignals(False)
+pv._set_period("近7日")
+app.processEvents()
+check(not pv._near7_mode and pv._inner_stack.count() == 2 and not _nav2.isVisible(),
+      "良率趋势: 仅切换时段未点「检索」时不出现批次/每天良率页")
+
+# 点「检索」后：饼图/详情 + 批次/每天 共四页，默认停在饼图页
+pv._on_search_stats()
+app.processEvents()
+check(getattr(pv, "_near7_mode", False) and pv._inner_stack.count() == 4
+      and isinstance(pv._inner_stack, _PageStack2)
+      and pv._inner_stack.indexOf(pv._reject_detail_view) == 3,
+      f"近7日检索: 查图区新增批次/每天两页且详情保留（当前 {pv._inner_stack.count()} 页）")
+check(pv._near7_batch_chart.title.startswith("近7日每个批次良率")
+      and pv._near7_day_chart.title.startswith("近7日每天良率")
+      and pv._inner_stack.currentIndex() == 0,
+      f"近7日检索: 默认停在「按剔除口统计 - 饼图」页（当前 {pv._inner_stack.currentIndex()}）")
+check(len(pv._near7_batch_chart._data) == 14 and len(pv._near7_day_chart._data) == 7,
+      "近7日检索: 批次与每天良率趋势数据已加载")
+# 翻页控件：可见的 ‹ › 按钮 + 页名页码（替代此前会闪退的鼠标拖动）
+check(isinstance(_nav2, _Near7Nav2) and _nav2.isVisible(),
+      "近7日检索: 饼图页上方显示 ‹ › 翻页控件")
+check(_nav2.lbl_page.text().startswith("近7日 1/3")
+      and "饼图" in _nav2.lbl_page.text(),
+      f"近7日检索: 页名页码随检索时段显示（{_nav2.lbl_page.text()}）")
+check(_nav2.btn_prev.toolTip() and _nav2.btn_next.toolTip(),
+      "近7日检索: 左右按钮带上一页/下一页提示")
+_nav2.btn_next.click()
+app.processEvents()
+check(pv._inner_stack.currentIndex() == 1 and "每批次良率" in _nav2.lbl_page.text(),
+      f"近7日检索: 点 › 切到「每批次良率」（当前 {pv._inner_stack.currentIndex()}）")
+_nav2.btn_next.click()
+app.processEvents()
+check(pv._inner_stack.currentIndex() == 2 and "每天良率" in _nav2.lbl_page.text(),
+      "近7日检索: 再点 › 切到「每天良率」")
+_nav2.btn_next.click()
+app.processEvents()
+check(pv._inner_stack.currentIndex() == 0 and "饼图" in _nav2.lbl_page.text(),
+      "近7日检索: 末页再点 › 循环回「饼图」")
+check("SWIPE_MIN_PX" not in _inspect.getsource(_PageStack2),
+      "近7日: 已移除鼠标拖动翻页逻辑（拖动会闪退），改用按钮")
+_src_pv2 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/production_view.py", encoding="utf-8").read()
+check("cx - slot // 2" not in _src_pv2,
+      "近7日: 趋势图 QRect 参数已取整（浮点 QRect 在绘制时抛异常导致整机闪退）")
+
+# 「详情」保持原有统计：翻页控件隐藏并切到详情页
+pv._btn_detail.click()
+app.processEvents()
+check(not _nav2.isVisible()
+      and pv._inner_stack.currentIndex() == pv._inner_stack.indexOf(pv._reject_detail_view),
+      "良率趋势: 点「详情」隐藏翻页控件并显示原有逐相机详情")
+pv._btn_pie.click()
+app.processEvents()
+check(_nav2.isVisible() and pv._inner_stack.currentIndex() == 0
+      and _nav2.lbl_page.text().startswith("近7日 1/3"),
+      "良率趋势: 回到「饼图」后重新显示翻页控件并停在第 1 页")
+# 「按缺陷项统计」不显示良率趋势页
+pv.stat_mode_buttons["按缺陷项统计"].click()
+app.processEvents()
+check(not _nav2.isVisible(), "良率趋势: 按缺陷项统计下不显示批次/每天良率翻页控件")
+pv.stat_mode_buttons["按剔除口统计"].click()
+app.processEvents()
+check(_nav2.isVisible() and pv._inner_stack.currentIndex() == 0,
+      "良率趋势: 切回按剔除口统计 - 饼图后恢复显示")
+
+# 点「返回」恢复默认统计并收起趋势页
+pv._on_search_stats()
+app.processEvents()
+check(not pv._near7_mode and pv._inner_stack.count() == 2 and not _nav2.isVisible()
+      and pv.period == "当前运行",
+      "近7日检索: 点「返回」恢复饼图/详情两页并隐藏翻页控件")
+
+# 「指定时间段」检索：同样提供批次/每天良率页
+pv.period_cb.blockSignals(True)
+pv.period_cb.setCurrentText("指定时间段")
+pv.period_cb.blockSignals(False)
+pv._set_period("指定时间段")
+app.processEvents()
+check(not pv._near7_mode and pv._inner_stack.count() == 2,
+      "指定时间段: 未点「检索」时不出现批次/每天良率页")
+pv._on_search_stats()
+app.processEvents()
+check(pv._near7_mode and pv._inner_stack.count() == 4 and _nav2.isVisible()
+      and pv._near7_batch_chart.title.startswith("指定时间段每个批次良率")
+      and pv._near7_day_chart.title.startswith("指定时间段每天良率"),
+      "指定时间段检索: 同样显示批次/每天良率页（标题随时段变化）")
+check(len(pv._near7_batch_chart._data) == 10
+      and len(pv._near7_day_chart._data) == 5
+      and _nav2.lbl_page.text().startswith("指定时间段 1/3"),
+      "指定时间段检索: 批次/每天趋势数据与页名页码已更新")
+pv._on_search_stats()
+app.processEvents()
+check(not pv._near7_mode and pv._inner_stack.count() == 2 and not _nav2.isVisible(),
+      "指定时间段检索: 点「返回」恢复原有饼图/详情两页")
+
+# ============ 2026-12-10 需求②：缺陷柏拉图（V3.8.5.45 只保留在按缺陷项统计-详情）============
+check(hasattr(pv.defect_stats_view, "_pareto")
+      and hasattr(pv.defect_stats_view._pareto, "set_data"),
+      "缺陷柏拉图: 缺陷项统计详情页含柏拉图组件")
+check(not hasattr(pv._reject_detail_view, "_pareto")
+      and not hasattr(pv._reject_detail_view, "set_defect_pareto_data"),
+      "缺陷柏拉图: 剔除口统计详情页不再显示柏拉图（只保留按缺陷项统计-详情）")
+_pareto = pv.defect_stats_view._pareto
+_pd_rows = _pareto.data()
+check(len(_pd_rows) > 0 and all(_pd_rows[i][1] >= _pd_rows[i + 1][1]
+                              for i in range(len(_pd_rows) - 1)),
+      "缺陷柏拉图: 柱体按数量降序排列")
+check(abs(_pd_rows[-1][2] - 100) < 0.01,
+      f"缺陷柏拉图: 累计占比末端 100%（实际 {_pd_rows[-1][2]:.2f}%）")
+_src_pareto = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/production_view.py", encoding="utf-8").read()
+check("class DefectParetoChart" in _src_pareto
+      and "drawLine(a[0], a[1], b[0], b[1])" in _src_pareto
+      and "累计占比折线" in _src_pareto,
+      "缺陷柏拉图: QPainter 自绘柱状 + 累计占比折线（双 Y 轴）")
+
+# ============ 2026-12-10 需求③：设备详细信息「设备当前性能」子页 + 权限 ============
+from production_view import DeviceDetailDialog as _DDD2
+from PyQt6.QtWidgets import QWidget as _QWidget4
+class _PermOwner(_QWidget4):
+    device_code = {}
+    _live_total = 0
+    _playing = False
+    def permission_check(self, key):
+        return key == "production_report"
+_perm_owner = _PermOwner()
+_dlg = _DDD2(_perm_owner, pv.user_manager)
+check(_dlg._tabs.count() == 2 and _dlg._tabs.tabText(1) == "设备当前性能",
+      f"设备性能: 弹窗含「设备信息」与「设备当前性能」两页（实际 {_dlg._tabs.count()} 页）")
+check(set(_dlg._perf_labels.keys()) == {"cpk", "ppm", "fty", "oee"}
+      and all(_dlg._perf_labels[k].text() for k in _dlg._perf_labels),
+      "设备性能: 显示 CPK / PPM / FTY / OEE 四指标")
+check(all(_dlg._perf_labels[k].text() == v
+          for k, v in _dlg._perf_values.items()),
+      "设备性能: 停机态显示参考基准值（CPK 1.42 / PPM 238 / FTY 98.2% / OEE 87.4%）")
+# 无权限用户：permission_check 返回 False 时不显示性能页
+class _NoPermOwner(_QWidget4):
+    device_code = {}
+    _live_total = 0
+    _playing = False
+    def permission_check(self, key):
+        return False
+_npo = _NoPermOwner()
+_dlg_no = _DDD2(_npo, None)
+check(_dlg_no._tabs.count() == 1 and _dlg_no._tabs.tabText(0) == "设备信息",
+      "设备性能: 无 production_report 权限用户不显示性能子页")
+_dlg.close()
+_dlg_no.close()
+
+# ============ 2026-12-10 修订①：详情页柏拉图置于表格上方并滚动显示 ============
+from PyQt6.QtWidgets import QScrollArea as _QSA2
+from production_view import PERIOD_DATA as _PD3
+_dsc3 = pv.defect_stats_view
+check(_dsc3._pareto.parentWidget() is _dsc3._detail_table.parentWidget()
+      and _dsc3._pareto.parentWidget() is not None,
+      "缺陷详情: 柏拉图与表格同属一个内容容器")
+_lay3 = _dsc3._pareto.parentWidget().layout()
+check(_lay3.indexOf(_dsc3._pareto) < _lay3.indexOf(_dsc3._detail_table),
+      "缺陷详情: 柏拉图位于表格上方（不再占用表格位置）")
+check(len(_dsc3.findChildren(_QSA2)) >= 1,
+      "缺陷详情: 柏拉图+表格放入滚动区，可下拉查看全部")
+_dsc3.set_data(_PD3["当前运行"]["camera_defects"])
+_dsc3.set_view("detail")
+app.processEvents()
+check(_dsc3._detail_table.rowCount() == 13
+      and _dsc3._detail_table.height() >= 13 * 20,
+      f"缺陷详情: 表格按 13 行撑高，不再只显示一行（h={_dsc3._detail_table.height()}）")
+check(_dsc3._pareto.height() == 230,
+      f"缺陷详情: 柏拉图高度 230px，为斜置缺陷名留出底部空间（实际 {_dsc3._pareto.height()}）")
+check("p.rotate(-_lbl_deg)" in _src_pareto
+      and "lbl = name if len(name) <= 5" not in _src_pareto,
+      "缺陷柏拉图: X 轴缺陷名斜置绘制且完整显示（不再截断为 5 个字）")
+_rdv3 = pv._reject_detail_view
+check(_rdv3.table.parentWidget() is not None
+      and _rdv3.table.parentWidget().layout().count() == 1,
+      "剔除口详情: 内容区只有相机统计表（无柏拉图）")
+check(_rdv3.table.height() >= max(1, _rdv3.table.rowCount()) * 20,
+      "剔除口详情: 表格按行数撑高")
+
+# ============ 2026-12-10 修订②：设备弹窗尺寸回正 + 指标问号悬浮 ============
+from PyQt6.QtWidgets import QLabel as _QLab3
+_po3 = _PermOwner()
+_d3 = _DDD2(_po3, None)
+check(_d3.size().width() == 420 and _d3.size().height() == 290,
+      f"设备性能: 弹窗固定为原尺寸 420x290（实际 {_d3.width()}x{_d3.height()}）")
+check(_d3._tabs.count() == 2, "设备性能: 两个页签保持不变")
+check(set(_d3._perf_labels.keys()) == {"cpk", "ppm", "fty", "oee"},
+      "设备性能: 四指标齐全")
+# 字号必须是小像素字号（曾误写成 QFont(family, Weight.Bold, n) 导致 700pt 撑大弹窗）
+check(all(_d3._perf_labels[k].font().pixelSize() == 18
+          and _d3._perf_labels[k].text() for k in _d3._perf_labels),
+      "设备性能: 数值使用 18px 字号且文本可见（弹窗不被撑大）")
+_help3 = [w for w in _d3.findChildren(_QLab3) if w.text() == "?"]
+check(len(_help3) == 4 and all(w.toolTip() for w in _help3),
+      "设备性能: 每个指标标题右侧有问号图标且带含义/操作建议悬浮提示")
+check("CPK（过程能力指数）" in _help3[0].toolTip()
+      or any("CPK" in w.toolTip() for w in _help3),
+      "设备性能: 问号悬浮提示包含指标含义与操作建议")
+_d3.close()
+
+# ============ 2026-12-10 修订③：新手引导（原「软件使用入门学习」，V3.8.5.46 改名）============
+from nav_dialogs import OnboardingDialog as _OBD3, ONBOARD_STEPS as _OBS3
+# 2026-12-10 修订（本轮）：重构为 11 步操作引导 —— 每步多个目标按顺序点亮/键入
+from nav_dialogs import (OnboardingDialog as _OBD3, ONBOARD_STEPS as _OBS3,
+                         OnboardSpotlight as _Spot5)
+_src_nav3 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/nav_dialogs.py",
+                 encoding="utf-8").read()
+check(len(_OBS3) == 11, f"新手引导: 共 11 步操作引导（实际 {len(_OBS3)}）")
+check(all({"title", "body", "actions"} <= set(st.keys()) for st in _OBS3),
+      "新手引导: 每步为「标题/正文/动作列表」结构（不再一步一按钮）")
+_all_acts3 = [a for st in _OBS3 for a in st["actions"]]
+check(all(len(a) == 3 and a[0] and a[1] and a[2] in ("click", "real", "input")
+          for a in _all_acts3),
+      "新手引导: 每个动作含「名称/目标键/模式」，模式仅 click/real/input")
+_counts3 = [len(st["actions"]) for st in _OBS3]
+check(_counts3 == [7, 3, 3, 5, 2, 7, 6, 1, 3, 1, 1],
+      f"新手引导: 11 步动作数依次为 7/3/3/5/2/7/6/1/3/1/1（实际 {_counts3}）")
+check(sum(1 for a in _all_acts3 if a[2] == "input") == 5,
+      "新手引导: 料号/批号/标称值/规格上下限共 5 个输入动作")
+_titles3 = [st["title"] for st in _OBS3]
+_expect3 = ["熟悉软件界面布局", "生产产品规格选择", "录入料号、批号信息", "设置检测内容",
+            "设备检测启动", "生产信息查看与追溯", "运行及操作日志查询", "AI 模型训练迭代",
+            "图像显示与查看", "数据保存", "设备维护与保养"]
+check(all(e in t for e, t in zip(_expect3, _titles3)),
+      f"新手引导: 11 步覆盖界面→规格→录入→检测设置→启动→追溯→日志→训练→图像→保存→维护（{_titles3}）")
+_missing3 = [k for k in {a[1] for a in _all_acts3}
+             if f'"{k}"' not in _src_nav3]
+check(not _missing3, f"新手引导: 所有目标键都能解析到真实控件/区域（缺失 {_missing3}）")
+check('mode == "input"' in _src_nav3 and 'mode == "real"' in _src_nav3,
+      "新手引导: 用「输入/真实操作/点击」三种模式区分动作")
+
+_ob3 = _OBD3(None, must_learn=True)
+check(_ob3.btn_skip.isEnabled() is False and _ob3.btn_close.isEnabled() is False,
+      "新手引导: 必须学习时「跳过」与关闭均禁用（无法跳过）")
+check(_ob3.windowTitle() == "新手引导" and _ob3.width() == 460 and _ob3.height() == 400,
+      f"新手引导: 窗口标题为「新手引导」且小巧（{_ob3.width()}x{_ob3.height()}）")
+check(_ob3.btn_prev.text() == "上一步" and _ob3.btn_prev.isEnabled() is False,
+      "新手引导: 「上一步」按钮首步禁用")
+check(_ob3.lbl_step.text() == "第 1 / 11 步"
+      and _ob3.lbl_title.text() == _OBS3[0]["title"] and _ob3.lbl_body.text(),
+      "新手引导: 初始显示第 1/11 步及标题正文")
+_btn_order = [_ob3.btn_row.itemAt(i).widget()
+              for i in range(_ob3.btn_row.count())
+              if _ob3.btn_row.itemAt(i).widget() is not None]
+check(_btn_order[:2] == [_ob3.btn_skip, _ob3.btn_prev]
+      and _btn_order[-1] is _ob3.btn_next,
+      f"新手引导: 按钮顺序为「跳过 → 上一步 → 下一步」（实际 {[b.text() for b in _btn_order]}）")
+check(_ob3.btn_next.isEnabled() is False,
+      "新手引导: 第 1 步有 7 个区域待点亮，未完成时「下一步」禁用")
+check(_ob3.lbl_practice.text().startswith("（1/7）"),
+      f"新手引导: 练习区提示当前是第几个目标（实际「{_ob3.lbl_practice.text()}」）")
+
+# 逐步走完 11 步：每个动作完成前都不能进入下一步
+_walk3 = []
+for _si, _st3 in enumerate(_OBS3):
+    if _ob3._step != _si:
+        _walk3.append(("步号不符", _si, _ob3._step))
+        break
+    if _ob3.btn_next.isEnabled():
+        _walk3.append(("未完成即可下一步", _si))
+    for _ai, (_lb3, _ky3, _md3) in enumerate(_ob3._step_actions()):
+        _cur3 = _ob3._current_action()
+        if _cur3 is None or _cur3[1] != _ky3:
+            _walk3.append(("动作顺序", _si, _ai))
+        _before3 = _ob3._step
+        _ob3._on_next()                     # 未完成时点「下一步」不应前进
+        if _ob3._step != _before3:
+            _walk3.append(("越过", _si, _ai))
+        if _md3 == "input":
+            _ob3._on_text_done("123")       # 输入动作须键入内容再回车
+        elif _md3 == "real":
+            _ob3._complete_action()         # 真实动作在真机窗口另行验证，这里只推进
+        else:
+            _ob3._on_practice()             # 点击动作 = 点橙色框
+        if _ob3._current_action() is not None and _ob3._current_action()[1] == _ky3:
+            _walk3.append(("动作未推进", _si, _ai))
+    if not _ob3._step_finished():
+        _walk3.append(("本步未完成", _si))
+    if not _ob3.btn_next.isEnabled():
+        _walk3.append(("未解锁", _si))
+    if _si < len(_OBS3) - 1:
+        _ob3.btn_next.click()
+check(not _walk3,
+      f"新手引导: 每步须按顺序完成全部动作才能进入下一步（异常 {_walk3[:3]}）")
+check(_ob3._step == 10 and _ob3.btn_next.text() == "完成",
+      "新手引导: 逐步翻到末页按钮变为「完成」")
+_ob3._on_prev()
+check(_ob3._step == 9 and _ob3.btn_prev.isEnabled() and not _ob3.btn_next.isEnabled(),
+      "新手引导: 「上一步」可回退，回退后需重新完成本步动作")
+for _lb3, _ky3, _md3 in _ob3._step_actions():
+    if _md3 == "input":
+        _ob3._on_text_done("1")
+    else:
+        _ob3._complete_action()
+_ob3._on_next()
+check(_ob3._step == 10 and not _ob3.btn_next.isEnabled(),
+      "新手引导: 回退后可再前进到末页，末页动作需重新完成后才能「完成」")
+for _lb3, _ky3, _md3 in _ob3._step_actions():   # 重新完成末页动作
+    if _md3 == "input":
+        _ob3._on_text_done("1")
+    else:
+        _ob3._complete_action()
+_ob3._on_next()                             # 末页点「完成」
+check(_ob3.completed is True, "新手引导: 完成后标记 completed=True")
+_ob3.close()
+_ob4 = _OBD3(None, must_learn=False)
+check(_ob4.btn_skip.isEnabled() is True and _ob4.btn_close.isEnabled() is True,
+      "新手引导: 已学习用户可跳过/关闭")
+check(_ob4.isModal() is False,
+      "新手引导: 窗口为非模态，保证高亮框可以接收点击")
+check(_ob4.testAttribute(_Qt.WidgetAttribute.WA_ShowWithoutActivating),
+      "新手引导: 非模态窗口不抢占焦点（WA_ShowWithoutActivating）")
+# 「跳过」需二次确认（2026-12-10 需求）：取消不结束，确认才结束整个引导
+_ob4._confirm_skip = lambda: False
+_ob4._on_skip()
+check(_ob4.result() == 0,
+      "新手引导: 点「跳过」先弹确认，选择继续学习则不结束引导")
+_ob4._confirm_skip = lambda: True
+_ob4._on_skip()
+check(_ob4.result() == 1,
+      "新手引导: 确认「跳过引导」后才结束整个引导")
+check("_confirm_skip" in _src_nav3 and "继续学习" in _src_nav3
+      and "setDefaultButton(QMessageBox.StandardButton.No)" in _src_nav3,
+      "新手引导: 跳过确认框默认按钮为「继续学习」（防误触）")
+_ob4.close()
+
+# 真实位置高亮框：控件 / 解析函数 / 输入框内键入三种定位
+from PyQt6.QtWidgets import QWidget as _QW5, QPushButton as _QPB5, QLabel as _QLab5
+from PyQt6.QtCore import QRect as _QR5, QEvent as _QEv5
+from PyQt6.QtGui import QKeyEvent as _QKE5
+_sw5 = _QW5()
+_sw5.resize(420, 220)
+_sw5.btn_start = _QPB5("设备启动", _sw5)
+_sw5.btn_start.setGeometry(16, 16, 120, 40)
+_sw5.btn_stop = _QPB5("设备停止", _sw5)
+_sw5.btn_stop.setGeometry(16, 70, 120, 40)
+_sw5._lbl_demo = _QLab5("输入框", _sw5)
+_sw5._lbl_demo.setGeometry(16, 124, 180, 32)
+_sw5.show()
+app.processEvents()
+_sp5 = _Spot5()
+_sp5.follow(_sw5.btn_start)
+_r5 = _sp5.resolve_rect()
+check(_r5 is not None and _r5.width() >= 120 and _r5.height() >= 40,
+      f"新手引导: 高亮框按真实控件位置定位（控件目标 {_r5}）")
+_sp5.follow(lambda: _QR5(10, 10, 60, 24))
+check(_sp5.resolve_rect() == _QR5(10, 10, 60, 24),
+      "新手引导: 表格行/单元格用解析函数返回矩形，高亮框每次刷新重新计算")
+_sp5.follow(lambda: None)
+check(_sp5.resolve_rect() is None and not _sp5.isVisible(),
+      "新手引导: 目标不可用时高亮框自动收起（不残留错位框）")
+_texts5 = []
+_sp5.text_done.connect(lambda t: _texts5.append(t))
+_sp5.follow(_sw5._lbl_demo, text_mode=True)
+check(_sp5._text_mode is True, "新手引导: 输入动作切换为「框内键入」模式")
+for _ch5 in "123":
+    _sp5.keyPressEvent(_QKE5(_QEv5.Type.KeyPress, _Qt.Key.Key_1,
+                             _Qt.KeyboardModifier.NoModifier, _ch5))
+check(_sp5._buffer == "123",
+      f"新手引导: 键入内容只记在提示框内、不写入真实控件（实际 {_sp5._buffer}）")
+_sp5.keyPressEvent(_QKE5(_QEv5.Type.KeyPress, _Qt.Key.Key_Return,
+                         _Qt.KeyboardModifier.NoModifier, "\r"))
+check(_texts5 == ["123"],
+      f"新手引导: 输入后按回车才发出完成信号（实际 {_texts5}）")
+
+# 对话框 + 真实控件：点橙色框逐个点亮目标，全部完成才解锁「下一步」
+_ob5 = _OBD3(_sw5, must_learn=False)
+_ob5._step = 4
+_ob5._render()
+check(_ob5._current_action() is not None and _ob5._current_action()[1] == "btn_start",
+      "新手引导: 第 5 步首个目标是「设备启动」")
+check(_ob5.btn_practice.isHidden() and _ob5._spotlight is not None
+      and _ob5._spotlight.resolve_rect() is not None,
+      "新手引导: 找到真实控件时隐藏窗口内练习按钮，改在控件位置高亮")
+_ob5._spotlight.clicked.emit()
+check(_ob5._current_action() is not None and _ob5._current_action()[1] == "btn_stop"
+      and not _ob5.btn_next.isEnabled(),
+      "新手引导: 点亮一个目标后自动指向下一个（设备停止），「下一步」仍禁用")
+_ob5._spotlight.clicked.emit()
+check(_ob5._step_finished() and _ob5.btn_next.isEnabled(),
+      "新手引导: 本步目标全部点亮后才解锁「下一步」")
+_ob5.close()
+_ob5.deleteLater()
+_sp5.hide_spotlight()
+_sp5.deleteLater()
+_sw5.close()
+_sw5.deleteLater()
+
+# 引导窗口初始居中 + 遮挡目标时自动挪位（2026-12-10 需求）
+_sw9 = _QW5()
+_sw9.resize(760, 560)
+_sw9.btn_start = _QPB5("设备启动", _sw9)
+_sw9.btn_start.setGeometry(16, 16, 120, 40)
+_sw9.btn_stop = _QPB5("设备停止", _sw9)
+_sw9.btn_stop.setGeometry(16, 70, 120, 40)
+_sw9.show()
+app.processEvents()
+_ob9 = _OBD3(_sw9, must_learn=False)
+_ob9._step = 4
+_ob9._render()
+_ob9.show()
+app.processEvents()
+_gp9 = _sw9.mapToGlobal(_sw9.rect().topLeft())
+_exp9x = _gp9.x() + (_sw9.width() - _ob9.width()) // 2
+_exp9y = _gp9.y() + (_sw9.height() - _ob9.height()) // 2
+check(abs(_ob9.x() - _exp9x) <= 4 and abs(_ob9.y() - _exp9y) <= 4,
+      f"新手引导: 窗口初始位于主界面正中间（实际 {_ob9.x()},{_ob9.y()}，"
+      f"期望 {_exp9x},{_exp9y}）")
+# 人为把引导窗口挪到目标上方 → 自动避开，不与高亮框重叠
+_ob9.move(_gp9.x() - 20, _gp9.y() - 20)
+app.processEvents()
+_pos9 = _ob9.pos()
+_ob9._sync_spotlight()
+app.processEvents()
+_rect9 = _ob9._spotlight.resolve_rect() if _ob9._spotlight else None
+check(_pos9 != _ob9.pos() and _rect9 is not None
+      and not _ob9.frameGeometry().intersects(_rect9.adjusted(-10, -10, 10, 10)),
+      "新手引导: 窗口遮住目标时自动移到不遮挡的一侧（保证用户能点到）")
+_ob9.close()
+_ob9.deleteLater()
+_sw9.close()
+_sw9.deleteLater()
+
+# 左下角「关于」右侧的新手引导小图标
+check(getattr(_mw, "btn_onboarding", None) is not None
+      and _mw.btn_onboarding.toolTip() == "新手引导",
+      "新手引导: 底部「关于」右侧有引导图标，悬浮提示为「新手引导」")
+check(_mw.btn_onboarding.x() > _mw.btn_about.x(),
+      "新手引导: 图标位于「关于」右侧")
+# 学习状态持久化（隔离到临时 users.json，不碰工程配置）
+import os as _os3
+_ob_path = _os3.path.join(_TMP_CFG_DIR, "users_onboard.json")
+_um5 = _UM(path=_ob_path)
+check(_um5.set_user_onboarded("o1", True) is True
+      and _um5.get_user("o1").get("onboarded") is True,
+      "新手引导: 完成学习后写入用户 onboarded 标记")
+_um6 = _UM(path=_ob_path)
+check(_um6.get_user("o1").get("onboarded") is True,
+      "新手引导: onboarded 标记持久化，重启后仍可跳过")
+_app_src3 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/app.py", encoding="utf-8").read()
+check("maybe_start_onboarding" in _app_src3
+      and "QTimer.singleShot(0, window.maybe_start_onboarding)" in _app_src3,
+      "新手引导: 软件启动后自动触发引导（非超管且未学习）")
+check(_src_nav3.count("新手引导") >= 3
+      and "软件使用入门学习" not in _app_src3,
+      "新手引导: 界面文案已由「软件使用入门学习」改名为「新手引导」")
+
+# ============ 2026-12-10 修订④（V3.8.5.45）：相机7/相机8 不显示 + 设备信息文字复原 ============
+from production_view import (CAMERA_NAMES as _CAM8,
+                             PV_CAMERA_NAMES as _PVCAM,
+                             PV_CAMERA_COUNT as _PVCAM_N)
+check(_PVCAM_N == 6 and list(_PVCAM) == list(_CAM8[:6]) and len(_CAM8) == 8,
+      "相机: 生产界面只显示前 6 路（8 路清单保留，供隐藏页/数据口径使用）")
+_cam6 = pv.cam_grid.cams
+check([c.name for c in _cam6] == list(_PVCAM) and all(c.isVisible() for c in _cam6),
+      f"相机: 生产界面相机网格实际只有 6 路且都可见（实际 {[c.name for c in _cam6]}）")
+check(_cam6[4].y() > _cam6[2].y() and _cam6[5].y() == _cam6[4].y(),
+      "相机: 6 路画布按 2 列 × 3 行排列")
+check(_cam6[-1].y() + _cam6[-1].height() < pv.cam_grid.height() - 8,
+      "相机: 相机7/相机8 的格子留白、不被其它画布占用")
+check(not any(n in ("飞料监测", "ZiGAA") for n in _PVCAM),
+      "相机: 飞料监测 / ZiGAA（第 7、8 路）不再出现在生产界面")
+
+_po4 = _PermOwner()
+_d4 = _DDD2(_po4, None)
+_d4.show()
+app.processEvents()
+_page4 = _d4._tabs.widget(0)
+_lbl4 = [w for w in _page4.findChildren(_QLab3)
+         if w.text() in ("设备编码", "设备名称", "设备型号", "出厂日期", "设备功率")]
+check(len(_lbl4) == 5 and all(w.contentsRect().height() >= 10 for w in _lbl4),
+      f"设备信息: 5 行标签文字完整可见（高度 {[w.contentsRect().height() for w in _lbl4]}）")
+_texts4 = [w.text() for w in _page4.findChildren(_QLab3)]
+check("VI-3000S" in _texts4 and "2025-01-20" in _texts4 and "2.4 kW" in _texts4,
+      "设备信息: 设备配置缺失的型号/出厂日期/功率用示例值兜底（不再显示「—」）")
+_d4._tabs.setCurrentIndex(1)
+app.processEvents()
+_perf4 = [w for w in _d4._tabs.widget(1).findChildren(_QLab3) if w.text() in ("CPK", "PPM", "FTY", "OEE")]
+check(len(_perf4) == 4 and all(w.contentsRect().height() >= 10 for w in _perf4),
+      "设备性能: 指标标题不再被子控件 padding 裁切（文字可见）")
+check(_d4.size().width() == 420 and _d4.size().height() == 290,
+      f"设备信息: 弹窗尺寸保持 420x290（实际 {_d4.width()}x{_d4.height()}）")
+_d4.close()
+
+# ============ 2026-12-10 修订⑤（V3.8.5.46）：相机7/8 全面隐藏 + 引导练习 + 贴边布局 ============
+from camera_scope import (VISIBLE_CAMERAS as _VC46,
+                          VISIBLE_CAMERA_COUNT as _VCC46)
+from production_view import (PERIOD_DATA as PERIOD_DATA,
+                               _defect_totals_from_data as _dtfd46)
+
+_cs46 = pv.camera_stats_view
+check(list(_cs46.cameras) == list(_VC46) and _cs46.summary_table.columnCount() == 7,
+      f"相机统计: 顶部标签与表格只含 6 路相机列（实际 {_cs46.cameras}）")
+check(list(_cs46._cam_buttons.keys()) == list(_VC46),
+      "相机统计: 相机标签按钮只有 6 个（相机7/8 已隐藏）")
+check(list(pv.defect_stats_view._cam_buttons.keys()) == ["全部"] + list(_VC46),
+      "缺陷项统计: 详情页相机筛选只有「全部」+ 6 路（相机7/8 已隐藏）")
+check(pv._reject_detail_view.table.rowCount() in (0, 6),
+      f"剔除口详情: 表格只列 6 路相机（实际 {pv._reject_detail_view.table.rowCount()} 行）")
+# 数据口径：隐藏相机后各统计之和仍与 KPI 一致
+_pd46 = PERIOD_DATA["当前运行"]
+_bad46 = int(_pd46["kpi"][2][1])
+_, _agg46 = _dtfd46(_pd46["camera_defects"])
+check(list(_pd46["camera_stats"].keys()) == list(_VC46)
+      and list(_pd46["camera_defects"].keys()) == list(_VC46),
+      "统计数据: 示例数据只含 6 路相机（相机7/8 不再参与统计）")
+check(sum(_agg46.values()) == _bad46,
+      f"统计数据: 6 路相机缺陷数之和=KPI 不良品总数（{sum(_agg46.values())} vs {_bad46}）")
+_sum46 = sum(int(v["不良品数"]) for v in _pd46["camera_stats"].values())
+check(_sum46 == _bad46,
+      f"统计数据: 6 路相机不良品数之和=KPI 不良品总数（{_sum46} vs {_bad46}）")
+
+# 左侧导航：相机7/相机8 图标隐藏，且整个页面不可进入
+_btn46 = [_mw.nav_buttons[1 + i] for i in range(8)]
+check(not _btn46[6].isVisible() and not _btn46[7].isVisible(),
+      "导航栏: 相机7/相机8 的图标已隐藏")
+check(list(getattr(_mw, "_hidden_cam_pages", [])) == [7, 8],
+      f"导航栏: 相机7/8 页面标记为隐藏（{getattr(_mw, '_hidden_cam_pages', None)}）")
+_mw.switch_page(7)
+check(_mw.stack.currentIndex() == 0,
+      f"导航栏: 直接跳到相机7 页面会被拦回生产运行首页（当前 {_mw.stack.currentIndex()}）")
+
+# 调试界面：同步/共享工位候选与流程设计不再含相机7/8
+_dv46 = _mw.debug_views[0]
+_other46 = getattr(getattr(_dv46, "_target_content", None), "_other_cameras", [])
+check(len(_other46) == 5
+      and "飞料监测" not in _other46
+      and "ZiGAA" not in _other46,
+      f"调试界面: 共享模板/模型候选不含相机7/相机8（实际 {_other46}）")
+_src_dv46 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/debug_view.py", encoding="utf-8").read()
+check("visible_stations" in _src_dv46,
+      "调试界面: 工位清单统一按可见 6 路截取（camera_scope.visible_stations）")
+
+# 主界面上下左右贴边（无留白）
+lay46 = _mw.stack.parentWidget().layout()
+_mg46 = lay46.contentsMargins()
+check(_mg46.left() == 0 and _mg46.top() == 0
+      and _mg46.right() == 0 and _mg46.bottom() == 0,
+      f"界面: 主内容区四边边距均为 0（实际 {_mg46.left()},{_mg46.top()},"
+      f"{_mg46.right()},{_mg46.bottom()}）")
+_app46 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/app.py", encoding="utf-8").read()
+check("nav_layout.setContentsMargins(0, 0, 0, 0)" in _app46
+      and "content.setContentsMargins(0, 0, 0, 0)" in _app46,
+      "界面: 导航栏与内容布局取消上下留白，背景贴边显示")
+
+# 良率趋势图 X 轴标签斜置完整显示（与柏拉图一致）
+_src46 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/production_view.py", encoding="utf-8").read()
+check("self._short_label" not in _src46
+      and _src46.count("p.rotate(-_lbl_deg)") >= 2
+      and "_lbl_deg = 75" in _src46,
+      "良率趋势图: 每批次/每天良率的底部标签也斜置（45/60/75° 自适应）且完整显示")
+
+# ============ 2026-12-10 需求⑦（V3.8.5.48）：统计信息卡片两界面共用同一实例 ============
+_mw._set_current_user(_adm_u)      # 超级管理员：统计卡片有权限显示
+_shared7 = _mw.production.panels[3]
+check(all(_d.stats_card.isHidden() for _d in _mw.debug_views),
+      "共享统计卡: 调试界面原有的独立镜像统计卡片全部隐藏")
+_src_dv7 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/debug_view.py", encoding="utf-8").read()
+check("def adopt_shared_stats" in _src_dv7
+      and "def release_shared_stats" in _src_dv7,
+      "共享统计卡: 调试界面提供共享卡片挂载/卸载接口")
+
+# 切到相机1 调试页：同一张卡片移入该页右栏顶部（与运行日志上下排列）
+_mw.switch_page(_mw.cam_start)
+_dv7 = _mw.debug_views[0]
+check(_shared7 is _mw.production.panels[3]
+      and _shared7.parent() is _dv7._right_host
+      and _dv7._right_host.layout() is _dv7._right_layout
+      and _dv7._right_layout.indexOf(_shared7) == 0,
+      "共享统计卡: 切到相机调试界面后统计卡片移入调试页右栏（同一控件实例，"
+      "父控件为调试页内部的右栏容器）")
+check(_dv7._right_host.width() == _mw.production._stats_col_w,
+      f"共享统计卡: 调试界面右栏宽度=生产界面统计卡宽度"
+      f"（{_dv7._right_host.width()} vs {_mw.production._stats_col_w}）")
+_t7 = _dv7._target_tabs
+check(_t7.count() == 4
+      and [_t7.tabText(i) for i in range(4)] == [
+          "检测流程设计", "产品目标搜索", "2. 计算元素精确查找", "3. 图像效果调节"]
+      and _t7.tabBar().elideMode() == _Qt.TextElideMode.ElideNone
+      and _t7.tabBar().usesScrollButtons()
+      and all(_t7.isTabVisible(i) for i in range(4)),
+      "调试页签: 4 个页签显示完整页名称、不省略文字（放不下时退回滚动箭头）")
+
+# 2026-12-10 需求（二次修订）：运行日志卡与统计卡一样两界面共用同一实例
+_shared_log7 = _mw.production.panels[4]
+check(_shared_log7 is _mw.production.panels[4]
+      and _shared_log7.parent() is _dv7._right_host
+      and _dv7._right_layout.indexOf(_shared_log7) == 1
+      and _dv7._run_log.isHidden(),
+      "共享运行日志卡: 切到调试界面后日志卡片移入右栏统计卡下方（同一控件实例），"
+      "调试界面自带日志视图始终隐藏")
+_dv7._sync_log_mirror()
+_rows_before7 = len(_mw.production._log_view._rows)
+_dv7._run_log.add("00:00:00", "冒烟测试: 调试界面日志转发校验", "#FFFFFF")
+check(len(_mw.production._log_view._rows) == _rows_before7 + 1,
+      "共享运行日志卡: 调试界面写入的运行日志同步出现在共用的日志卡片中")
+
+# 2026-12-10 需求：页签在**所有**相机调试页都显示完整名称——此前相机1/2/5/6 的
+# 「检测流程设计」「图像效果调节」被页签栏挤出可视区（相机3/4 因滚动位置不同碰巧可见）。
+# 同时校验左侧 R/G/B 通道列始终紧贴主画布右侧（窗口变窄时不再被挤到主画布上）。
+_prev_win_size = _mw.size()
+_prev_win_visible = _mw.isVisible()
+# 主窗口在回归中段已 hide()，此时子控件不会重新布局、几何是旧值；
+# 本段需要真实几何，临时显示窗口测量，结束后恢复隐藏。
+if not _prev_win_visible:
+    _mw.show()
+    app.processEvents()
+# 运行日志卡默认收起（2026-12-10 需求）：本节校验「展开」状态下两界面同高
+_mw.production.set_log_card_visible(True, persist=False)
+app.processEvents()
+_tab_pages = [i for i, _d in enumerate(_mw.debug_views)
+              if _mw.stack.widget(_mw.cam_start + i) is _d
+              and (_mw.cam_start + i) not in getattr(_mw, "_hidden_cam_pages", [])]
+_full_tab_names = ["检测流程设计", "产品目标搜索", "2. 计算元素精确查找", "3. 图像效果调节"]
+_tab_bad = []
+_pos_bad = []
+_hgt_bad = []
+for _W in (1440, 1530):
+    _mw.resize(_W, 900)
+    app.processEvents()
+    # 先回生产界面记录两张卡片的真实高度，再逐页比对（2026-12-10 需求：两界面同高）
+    _mw.switch_page(0)
+    app.processEvents()
+    _p_sh, _p_lh = _shared7.height(), _shared_log7.height()
+    for _i in _tab_pages:
+        _mw.switch_page(_mw.cam_start + _i)
+        app.processEvents()
+        _d = _mw.debug_views[_i]
+        _tt = _d._target_tabs
+        _need = sum(_tt.tabBar().tabSizeHint(_k).width() for _k in range(4))
+        _have = _tt.width()
+        if not (_tt.count() == 4
+                and [_tt.tabText(_k) for _k in range(4)] == _full_tab_names
+                and _tt.tabBar().elideMode() == _Qt.TextElideMode.ElideNone
+                and all(_tt.isTabVisible(_k) for _k in range(4))
+                and _need <= _have):
+            _tab_bad.append((_W, _i + 1, _need, _have))
+        _mp, _rp = _d._cams[0], _d._cams[1]
+        _gap = _rp.x() - (_mp.x() + _mp.width())
+        if not (_mp.width() == 400 and 0 < _gap <= 12):
+            _pos_bad.append((_W, _i + 1, _mp.width(), _rp.x(), _gap))
+        # 两张共享卡片在调试页的高度必须与生产界面一致，两卡间隙 16px
+        _c_gap = _shared_log7.y() - (_shared7.y() + _shared7.height())
+        if not (_shared7.height() == _p_sh and _shared_log7.height() == _p_lh
+                and _c_gap == _mw.production.RIGHT_GAP):
+            _hgt_bad.append((_W, _i + 1, _shared7.height(), _p_sh,
+                             _shared_log7.height(), _p_lh, _c_gap))
+check(not _tab_bad,
+      "调试页签: 每个相机调试页的 4 个页签都完整显示页名称（所需宽 ≤ 可用宽）"
+      + ("" if not _tab_bad else f" 异常(窗口宽, 相机序号, 所需宽, 可用宽)={_tab_bad}"))
+check(not _pos_bad,
+      "预览布局: R/G/B 通道列始终紧贴主画布右侧（窗口变窄不再左移/覆盖主画布）"
+      + ("" if not _pos_bad else f" 异常(窗口宽, 相机序号, 主画布宽, RGB x, 间距)={_pos_bad}"))
+check(not _hgt_bad,
+      "共享卡片: 统计卡/运行日志卡在调试界面的高度与生产界面完全一致（间隙 16px）"
+      + ("" if not _hgt_bad else f" 异常(窗口宽, 相机序号, 调试统计高, 生产统计高,"
+         f" 调试日志高, 生产日志高, 间隙)={_hgt_bad}"))
+_mw.switch_page(_mw.cam_start)
+app.processEvents()
+_mw.resize(_prev_win_size)
+app.processEvents()
+if not _prev_win_visible:
+    _mw.hide()
+    app.processEvents()
+check(_dv7.stats_card.isHidden(),
+      "共享统计卡: 调试页原有的独立统计卡片仍隐藏（不重复显示）")
+
+# 在统计卡片上做操作：统计方式 / 饼图-详情 / 时段 / 产品筛选
+_pv7 = _mw.production
+_pv7.stat_mode_buttons["按缺陷项统计"].click()
+_pv7._btn_detail.click()
+_pv7.period_cb.blockSignals(True)
+_pv7.period_cb.setCurrentText("白班")
+_pv7.period_cb.blockSignals(False)
+_pv7._set_period("白班")
+_pv7._stat_filter_products = [{"封装规格": "电容 0402"}]
+app.processEvents()
+# 切到另一相机调试页，再切回生产界面
+_mw.switch_page(_mw.cam_start + 1)
+app.processEvents()
+check(_shared7.parent() is _mw.debug_views[1]._right_host
+      and _mw.debug_views[1]._right_layout.indexOf(_shared7) == 0
+      and _mw.debug_views[0]._right_layout.indexOf(_shared7) < 0
+      and _shared_log7.parent() is _mw.debug_views[1]._right_host
+      and _mw.debug_views[1]._right_layout.indexOf(_shared_log7) == 1
+      and _mw.debug_views[0]._right_layout.indexOf(_shared_log7) < 0,
+      "共享卡片: 切换不同相机调试页时统计卡与运行日志卡一起跟随移动（不重复、不重建）")
+_mw.switch_page(0)
+app.processEvents()
+check(_shared7.parent() is _pv7 and not _shared7.isHidden()
+      and _shared_log7.parent() is _pv7 and not _shared_log7.isHidden()
+      and not hasattr(_shared7, "_shared_orig_height")
+      and not hasattr(_shared_log7, "_shared_orig_height"),
+      "共享卡片: 切回生产界面后统计卡与运行日志卡回到原位并保持显示"
+      "（调试页固定的高度限制已恢复）")
+check(_pv7.stat_mode == "按缺陷项统计" and _pv7._chart_view_mode == "detail"
+      and _pv7.period == "白班"
+      and _pv7._stat_filter_products == [{"封装规格": "电容 0402"}],
+      "共享统计卡: 筛选/统计方式/饼图详情/时段等操作状态切页后不被重置")
+# 恢复运行日志卡默认收起状态
+_pv7.set_log_card_visible(False, persist=False)
+app.processEvents()
+# 收尾复位
+_pv7.stat_mode_buttons["按剔除口统计"].click()
+_pv7._btn_pie.click()
+_pv7._stat_filter_products = []
+_pv7.period_cb.blockSignals(True)
+_pv7.period_cb.setCurrentText("当前运行")
+_pv7.period_cb.blockSignals(False)
+_pv7._set_period("当前运行")
+app.processEvents()
+
+# ============ 2026-12-10 需求：运行日志默认隐藏 + 底部切换 + 状态记忆 ============
+_pv8 = _mw.production
+_H8 = _pv8.height()
+check(_pv8._log_card_visible is False and _pv8.panels[4].isHidden(),
+      "运行日志: 默认隐藏（生产界面不显示运行日志卡片）")
+check(_pv8.panels[3].height() == _H8 and _pv8._stats_card_h == _H8,
+      f"运行日志: 隐藏时统计信息卡自动拉长占满右列（{_pv8.panels[3].height()} / {_H8}）")
+check(_mw.btn_log_toggle.text() == "运行日志：展开"
+      and _mw.btn_log_toggle.x() > _mw.lbl_runtime_footer.x(),
+      "运行日志: 底部「运行时间」右侧有「展开/隐藏」切换按钮")
+_mw.btn_log_toggle.click()
+app.processEvents()
+check(_pv8._log_card_visible and not _pv8.panels[4].isHidden()
+      and _mw.btn_log_toggle.text() == "运行日志：收起",
+      "运行日志: 点击切换后展开卡片，按钮变为「收起」")
+check(_pv8._stats_card_h == int(_H8 * _pv8.STATS_RATIO)
+      and _pv8.panels[4].height() == _H8 - _pv8._stats_card_h - _pv8.RIGHT_GAP
+      and _pv8.panels[4].y()
+      - (_pv8.panels[3].y() + _pv8.panels[3].height()) == _pv8.RIGHT_GAP,
+      "运行日志: 展开后统计卡恢复原高度、日志卡按原高度显示（间隙 16px）")
+check(_pv8._load_log_card_visible() is True,
+      "运行日志: 展开状态写入 panel_state.json（重启后保持）")
+_mw.btn_log_toggle.click()
+app.processEvents()
+check(_pv8._log_card_visible is False and _pv8.panels[4].isHidden()
+      and _pv8._load_log_card_visible() is False,
+      "运行日志: 再次收起并记忆为隐藏（下次启动仍默认隐藏）")
+
+# ============ 2026-12-10 需求：统计卡两行筛选项 / KPI 两行大字号 / 饼图图例居中 ============
+_pv9 = _mw.production
+# 运行日志收起（统计卡变高）：筛选行两行 3+3，字号放大，KPI 两行大字号
+check(_pv9._stat_ctl_roomy is True,
+      "统计卡两行排版: 运行日志收起时启用两行筛选项")
+_grid9 = _pv9._stat_ctl_grid
+_pos9 = [_grid9.getItemPosition(_grid9.indexOf(w))
+         for w in _pv9._stat_ctl_widgets]
+check([p[0] for p in _pos9] == [0, 0, 0, 1, 1, 1]
+      and [p[1] for p in _pos9] == [0, 1, 2, 0, 1, 2],
+      f"统计卡两行排版: 前三个（时段/开始/结束）一行、后三个（产品筛选/检索/导出）一行"
+      f"（实际 {[(p[0], p[1]) for p in _pos9]}）")
+check("font-size: 11px" in _pv9.period_cb.styleSheet()
+      and "font-size: 11px" in _pv9._btn_search_stat.styleSheet(),
+      f"统计卡两行排版: 筛选项字号调大（时段 '{_pv9.period_cb.styleSheet()}'，"
+      f"检索 '{_pv9._btn_search_stat.styleSheet()}'）")
+_kg9 = _pv9.kpi_grid
+_kpos9 = [_kg9.layout().getItemPosition(_kg9.layout().indexOf(c))
+          for c in _kg9._cell_frames]
+check(_kg9._roomy and _kpos9[0][2] == 2
+      and [p[0] for p in _kpos9] == [0, 0, 0, 0, 1, 1, 1]
+      and [p[1] for p in _kpos9] == [0, 1, 2, 3, 1, 2, 3],
+      "统计卡两行排版: KPI 第一行 总数+良品数/不良品数/重检数、"
+      f"第二行 良品率/不良率/重检率（总数跨两行，实际 {[(p[0], p[1], p[2]) for p in _kpos9]}）")
+check(_kg9._val_px == 18 and _kg9._lab_px == 12
+      and "font-size: 18px" in _kg9._cells[1][0].styleSheet(),
+      f"统计卡两行排版: KPI 字号调大（数值 {_kg9._val_px}px / 标签 {_kg9._lab_px}px）")
+# 运行日志展开：内部布局仍按原样（筛选单行 6 个、KPI 单行 9/11px）
+_pv9.set_log_card_visible(True, persist=False)
+app.processEvents()
+_pos9b = [_grid9.getItemPosition(_grid9.indexOf(w))
+          for w in _pv9._stat_ctl_widgets]
+check(_pv9._stat_ctl_roomy is False
+      and [p[0] for p in _pos9b] == [0] * 6
+      and [p[1] for p in _pos9b] == [0, 1, 2, 3, 4, 5]
+      and "font-size: 9px" in _pv9.period_cb.styleSheet(),
+      "统计卡两行排版: 运行日志展开时保持原单行布局与字号")
+check(not _kg9._roomy and _kg9._val_px == 11 and _kg9._lab_px == 9,
+      "统计卡两行排版: 运行日志展开时 KPI 保持原单行布局与字号")
+_pv9.set_log_card_visible(False, persist=False)
+app.processEvents()
+check(_pv9._stat_ctl_roomy is True and _kg9._roomy,
+      "统计卡两行排版: 再次收起运行日志后恢复两行排版")
+
+# 点击「模拟生产」直接开始（无设置弹窗）；期间点「设备启动」被拦截并提示
+_pv9._on_simulate_clicked()
+app.processEvents()
+check(_pv9.is_simulating() and _pv9._btn_simulate.isHidden(),
+      "模拟生产: 点击按钮直接开始运行，不再弹出设置窗口")
+from PyQt6.QtWidgets import QMessageBox as _QMB9
+_orig_exec9 = _QMB9.exec
+_seen_msg = {}
+def _fake_exec9(self):
+    _seen_msg["text"] = self.text()
+    return 0
+_QMB9.exec = _fake_exec9
+try:
+    _playing9 = _mw._playing
+    _mw._on_start()
+    check(_seen_msg.get("text") == "当前正在模拟生产中，等结束后再点击设备启动按钮",
+          f"模拟生产: 期间点击「设备启动」提示稍后再启动"
+          f"（实际 {_seen_msg.get('text')!r}）")
+    check(_mw._playing == _playing9,
+          "模拟生产: 期间点击「设备启动」不生效（未进入生产运行态）")
+finally:
+    _QMB9.exec = _orig_exec9
+_pv9._finish_simulation()
+app.processEvents()
+check(not _pv9.is_simulating() and not _pv9._btn_simulate.isHidden(),
+      "模拟生产: 结束后可再次点击「设备启动」/「模拟生产」")
+
+# 按缺陷项统计饼图页：图例与左侧饼图一起在卡片内垂直居中（不贴顶）
+from production_view import DefectStatsContainer as _DSC9
+_dsc9 = _DSC9()
+_dsc9.resize(640, 620)
+_dsc9.show()
+app.processEvents()
+_c9 = _dsc9._chart.geometry()
+_l9 = _dsc9._legend_scroll.geometry()
+check(_c9.width() > 0 and _l9.width() > 0,
+      f"缺陷项饼图页: 饼图与图例已布局（饼图 {_c9.width()}x{_c9.height()} / "
+      f"图例 {_l9.width()}x{_l9.height()}）")
+check(_l9.height() >= 500,
+      f"缺陷项饼图页: 图例表格高度占满页面可用高度（实际 {_l9.height()} / 620）")
+check(abs(_c9.center().y() - _l9.center().y()) <= 2,
+      "缺陷项饼图页: 右侧图例与左侧饼图上下居中（同一水平中心线，"
+      f"饼图中心 y={_c9.center().y()} / 图例中心 y={_l9.center().y()}）")
+check(_c9.top() > 40,
+      f"缺陷项饼图页: 饼图+图例整块在卡片内垂直居中、不贴顶（饼图 top={_c9.top()}）")
+_dsc9.close()
+_dsc9.deleteLater()
+app.processEvents()
 
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============
 check(all((open(_p, "rb").read() if os.path.exists(_p) else None) == _o

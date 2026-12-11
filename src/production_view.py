@@ -9,23 +9,31 @@ from datetime import datetime, timedelta
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QPushButton, QLineEdit, QComboBox, QDialog, QInputDialog, QScrollArea, QFrame,
-    QStackedWidget, QStackedLayout, QTableWidget, QTableWidgetItem, QHeaderView,
+    QStackedWidget, QStackedLayout, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
     QSizePolicy, QApplication, QMenu, QMessageBox, QFileDialog
 )
 from PyQt6.QtCore import Qt, QTimer, QRect, QSize, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QColor, QFont, QFontMetrics, QPainter, QPixmap, QIcon, QPen, QBrush, QAction
 
-# 演示用：模拟生产批次视为「完成」的时长（毫秒）。到点后「模拟生产」按钮
-# 文案由「模拟生产中」转为「模拟生产结束」。可按需调整。
-SIM_END_MS = 5000
+# 模拟生产照片目录（2026-12-10 需求）：固定读取 output/assets（开发时
+# 项目根目录 output/assets；打包后 exe 同级 assets——exe 本身在 output/ 下，
+# 两者指向同一目录），不再由用户逐个相机设置路径。
+SIM_ASSETS_SUBDIR = "assets"
+SIM_IMAGE_EXTS = (".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp")
+# 模拟生产：每展示一张照片代表的过料件数（2026-12-10 需求）——按正常累计逻辑
+# 一次性计入该批量，使「按剔除口 / 按缺陷项 → 详情」有可见的示例数据，
+# 而不是每张照片只累计 20 件导致表格几乎全为 0。
+SIM_PHOTO_BATCH = 1000
 
 from styles import COLORS, register_restyle
 from permission_ui import bind
-import simulate_config as _simcfg
 from components import (
     FloatPanel, EditableKpiGrid, DonutChart, LogView, CameraPreview, StateToggle,
     make_sample_frames
 )
+# 相机显示范围：相机7 / 相机8 在界面全面隐藏（数据仍按 8 路）
+from camera_scope import (VISIBLE_CAMERAS, VISIBLE_CAMERA_COUNT,
+                          visible_defect_data)
 from alarm_config import (
     BIN_KEYS, VALVE_KEYS, SQ_KEYS, sq_threshold,
     bin_full_threshold, valve_life_threshold,
@@ -128,6 +136,12 @@ CAMERA_NAMES = [
 ]
 # ZiGAA 品牌展示相机：始终固定显示 ZiGAA 图片、不参与逐帧刷新（恒为最后一格）
 ZIGAA_CAM_INDEX = 7
+
+# 2026-12-10 需求（V3.8.5.45）：生产界面左侧相机画布只显示前 6 路相机；
+# 相机7（飞料监测）/相机8（ZiGAA）不再显示，其网格格子留白、不被其它画布占用。
+# 导航栏、调试界面仍按完整 8 路清单工作，本清单仅用于生产界面相机网格。
+PV_CAMERA_COUNT = 6
+PV_CAMERA_NAMES = CAMERA_NAMES[:PV_CAMERA_COUNT]
 
 
 def _make_zigaa_pixmap(w, h, font_family="Microsoft YaHei") -> "QPixmap":
@@ -297,10 +311,11 @@ def _make_user_frames(image_path: str, w: int, h: int, count: int = 12) -> list:
 
 # ============ 多时段示例数据（当前运行 / 指定时间段 / 白班 / 中班 / 晚班）============
 # 以基础数据按倍数缩放生成，供「统计时段」下拉切换演示。
+# 相机7/相机8 隐藏（2026-12-10 需求）：示例数据只生成前 6 路，
+# 各相机之和仍严格等于 KPI 总数 / 不良数（权重自动按 6 路归一化）。
 _BASE_CAM = [
     ("相机1", 9887, 108, 5), ("相机2", 9987, 3, 10), ("相机3", 9765, 235, 0),
     ("相机4", 9934, 64, 2), ("相机5", 9876, 115, 9), ("相机6", 9875, 115, 10),
-    ("相机7", 9900, 80, 5), ("相机8", 9850, 150, 15),
 ]
 # 缺陷类型（按缺陷项统计表的所有行；新增多项后表体可滚动显示）。
 # 2026-11-11 需求：示例检测项名称与最新检测项出厂清单（debug_view.FACTORY_DETECT_ITEMS
@@ -376,7 +391,7 @@ _CAM_WEIGHTS = {
     "相机5": 1.01, "相机6": 0.99, "相机7": 1.00, "相机8": 0.98,
 }
 _BASE_DEF = []
-for _cam in [f"相机{i}" for i in range(1, 9)]:
+for _cam in VISIBLE_CAMERAS:
     _w = _CAM_WEIGHTS[_cam]
     _BASE_DEF.append((_cam, [(d, max(0, int(round(_DEFECT_BASE[d] * _w))))
                              for d in _DEFECT_TYPES]))
@@ -492,6 +507,7 @@ _PERIOD_PROFILE = {
     "白班":       (4, 96.2, 1.0),
     "中班":       (3, 95.7, 1.0),
     "晚班":       (2, 96.5, 1.0),
+    "近7日":      (14, 96.4, 1.0),
 }
 # 示例数据标定：使「反推速度」与统计卡片显示的「平均速度（约 11000 Pcs/Min）」一致。
 # 每个 scale 单位对应 30 分钟运行时长（11000 Pcs/Min × 30 Min = 330000），
@@ -501,7 +517,7 @@ _EXAMPLE_UNIT_MIN = 30        # 每个 scale 单位对应的运行时长（分�
 _EXAMPLE_BASE = int(round(_EXAMPLE_SPEED * _EXAMPLE_UNIT_MIN))   # 330000
 
 PERIOD_DATA = {}
-for _p in ["当前运行", "指定时间段", "白班", "中班", "晚班"]:
+for _p in ["当前运行", "指定时间段", "白班", "中班", "晚班", "近7日"]:
     _f, _yield, _rechk = _PERIOD_PROFILE[_p]
     _total = _EXAMPLE_BASE * _f
     _good = int(round(_total * _yield / 100))
@@ -561,6 +577,38 @@ for _p in ["当前运行", "指定时间段", "白班", "中班", "晚班"]:
 CAMERA_STATS_DATA = PERIOD_DATA["当前运行"]["camera_stats"]
 CAMERA_DEFECTS_DATA = PERIOD_DATA["当前运行"]["camera_defects"]
 
+# 近7日良率趋势示例数据：按批次 / 按天两组，供「近7日」检索后的滑动趋势页显示。
+# 检索型号不同不改变示例形状（演示用），数值围绕该时段良率小幅波动。
+_NEAR7_BATCH_YIELDS = [
+    ("12-04 批次A", 95.8), ("12-04 批次B", 96.4),
+    ("12-05 批次A", 95.2), ("12-05 批次B", 96.9),
+    ("12-06 批次A", 96.1), ("12-06 批次B", 95.5),
+    ("12-07 批次A", 97.0), ("12-07 批次B", 96.2),
+    ("12-08 批次A", 96.6), ("12-08 批次B", 95.9),
+    ("12-09 批次A", 96.8), ("12-09 批次B", 97.2),
+    ("12-10 批次A", 96.3), ("12-10 批次B", 96.7),
+]
+_NEAR7_DAY_YIELDS = [
+    ("12-04", 96.1), ("12-05", 96.0), ("12-06", 95.8),
+    ("12-07", 96.6), ("12-08", 96.3), ("12-09", 97.0), ("12-10", 96.5),
+]
+# 指定时间段良率趋势示例数据（2026-12-10 需求⑤）：检索后与近7日一样提供
+# 「每批次良率 / 每天良率」两页，数值围绕该时段良率（96.3%）小幅波动。
+_RANGE_BATCH_YIELDS = [
+    ("批次01", 96.5), ("批次02", 95.9), ("批次03", 96.8),
+    ("批次04", 96.2), ("批次05", 95.6), ("批次06", 97.1),
+    ("批次07", 96.4), ("批次08", 96.9), ("批次09", 95.8), ("批次10", 96.6),
+]
+_RANGE_DAY_YIELDS = [
+    ("第1天", 96.2), ("第2天", 96.7), ("第3天", 95.9),
+    ("第4天", 96.5), ("第5天", 96.1),
+]
+# 检索后可展示良率趋势的时段 → (页名前缀, 批次数据, 每天数据)
+_SEARCH_YIELD_TRENDS = {
+    "近7日": ("近7日", _NEAR7_BATCH_YIELDS, _NEAR7_DAY_YIELDS),
+    "指定时间段": ("指定时间段", _RANGE_BATCH_YIELDS, _RANGE_DAY_YIELDS),
+}
+
 
 # ============ 统计时段默认时间（白班/中班/晚班等，修改后持久化）============
 def _config_dir():
@@ -579,6 +627,7 @@ _DEFAULT_PERIOD_TIMES = {
     "白班": ("08:00", "16:00"),
     "中班": ("16:00", "24:00"),
     "晚班": ("00:00", "08:00"),
+    "近7日": ("7日前", "现在"),
 }
 
 
@@ -633,11 +682,14 @@ def compact_table_style():
 
 
 class CameraGrid(QWidget):
-    """8 路相机网格：2 列 × 4 行，填充面板高度。
+    """相机网格：2 列 × 4 行（按 8 路布局计算格子尺寸），填充面板高度。
 
     - 相机总高占据整个面板（即整个窗口高度）
     - 相机之间留间隙（GAP）
     - 每个相机保持 4:3，即 画布宽 = 画布高 × 1.333
+    - 2026-12-10 需求（V3.8.5.45）：生产界面只传入 6 路相机，
+      因此第 4 行两个格子留白、不摆放任何画布（格子尺寸仍按 4 行计算，
+      已显示的相机大小与位置保持不变）。
     """
 
     COLS = 2
@@ -683,7 +735,8 @@ class CameraStatsView(QWidget):
     def __init__(self, parent=None, camera_stats_data=None, camera_defects_data=None):
         super().__init__(parent)
         self.current_cam = "相机4"
-        self.cameras = [f"相机{i}" for i in range(1, 9)]
+        # 2026-12-10 需求：相机7/相机8 隐藏，界面只显示前 6 路
+        self.cameras = list(VISIBLE_CAMERAS)
         self._cam_buttons = {}
         self._cleared = False
         self.camera_stats_data = camera_stats_data or CAMERA_STATS_DATA
@@ -896,7 +949,8 @@ class DefectStatsView(QWidget):
     def __init__(self, parent=None, camera_defects_data=None):
         super().__init__(parent)
         self.defect_types = [d[0] for d in (camera_defects_data or CAMERA_DEFECTS_DATA)["相机1"]]
-        self.cameras = [f"相机{i}" for i in range(1, 9)]
+        # 相机7/相机8 隐藏：汇总只统计前 6 路
+        self.cameras = list(VISIBLE_CAMERAS)
         self._cleared = False
         self.camera_defects_data = camera_defects_data or CAMERA_DEFECTS_DATA
         lay = QVBoxLayout(self)
@@ -1093,9 +1147,11 @@ class DefectStatsContainer(QWidget):
     def __init__(self, parent=None, camera_defects_data=None):
         super().__init__(parent)
         self.setStyleSheet(f"background-color: {COLORS['bg_card']};")
-        self._data = camera_defects_data or CAMERA_DEFECTS_DATA
+        # 相机7/相机8 隐藏：聚合/柏拉图/详情只使用前 6 路相机数据
+        self._data = visible_defect_data(camera_defects_data or CAMERA_DEFECTS_DATA)
         self._defect_types = [d[0] for d in self._data["相机1"]]
-        self._cameras = [f"相机{i}" for i in range(1, 9)]
+        # 相机7/相机8 隐藏：详情页相机筛选按钮只有前 6 路 + 「全部」
+        self._cameras = list(VISIBLE_CAMERAS)
         self._current_cam = "全部"
         self._cleared = False
 
@@ -1142,10 +1198,15 @@ class DefectStatsContainer(QWidget):
         legend_widget.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         legend_scroll.setWidget(legend_widget)
+        # 2026-12-10 修订：图例表格占满卡片可用高度（此前高度按内容 sizeHint 计算，
+        # 运行日志收起、统计卡变高时表格只占一小截，下方大片空白）。
+        legend_scroll.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                    QSizePolicy.Policy.Expanding)
         self._legend_widget = legend_widget
         self._legend_scroll = legend_scroll
         chart_h.addWidget(legend_scroll, 1)
-        pie_lay.addLayout(chart_h)
+        # 饼图 + 图例整行占满页面可用高度：图例表格拉伸填满，饼图在行内垂直居中。
+        pie_lay.addLayout(chart_h, 1)
 
         self._stack.addWidget(pie_page)
 
@@ -1178,8 +1239,27 @@ class DefectStatsContainer(QWidget):
         cam_row.addStretch(1)
         detail_lay.addLayout(cam_row)
 
+        # 2026-12-10 修订：缺陷柏拉图置于表格上方，二者整体放入滚动区——
+        # 一页即可同时看到柏拉图与完整表格，高度不足时下拉滚动条查看全部。
+        _detail_scroll = QScrollArea()
+        _detail_scroll.setWidgetResizable(True)
+        _detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        _detail_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }")
+        _detail_content = QWidget()
+        _detail_content.setStyleSheet(f"background-color: {COLORS['bg_card']};")
+        _dc_lay = QVBoxLayout(_detail_content)
+        _dc_lay.setContentsMargins(0, 0, 0, 0)
+        _dc_lay.setSpacing(6)
+        self._pareto = DefectParetoChart()
+        # 2026-12-10 修订（V3.8.5.45）：X 轴缺陷名斜置完整显示，需要更多底部空间，
+        # 图表高度 200→230，柱体高度不被压缩（详情页整体在滚动区内，可下拉查看）。
+        self._pareto.setFixedHeight(230)
+        _dc_lay.addWidget(self._pareto)
         self._detail_table = DefectSPCStatTable()
-        detail_lay.addWidget(self._detail_table, 1)
+        _dc_lay.addWidget(self._detail_table)
+        _detail_scroll.setWidget(_detail_content)
+        detail_lay.addWidget(_detail_scroll, 1)
 
         self._stack.addWidget(detail_page)
         lay.addWidget(self._stack, 1)
@@ -1246,12 +1326,24 @@ class DefectStatsContainer(QWidget):
             rows.append((d, nom, lo, hi, below, above, ratio))
         return rows
 
+    def _fit_detail_table_height(self):
+        """按当前行数撑高 SPC 表格，使滚动区内完整显示全部缺陷行。"""
+        t = getattr(self, "_detail_table", None)
+        if t is None:
+            return
+        rh = t.verticalHeader().defaultSectionSize() or 20
+        hh = t.horizontalHeader().height() or 28
+        t.setFixedHeight(hh + rh * max(1, t.rowCount()) + 6)
+
     def _refresh_detail(self):
         if self._current_cam == "全部" and not self._cleared:
             rows = self._all_rows()
         else:
             rows = self._camera_rows(self._current_cam) if not self._cleared else []
         self._detail_table.set_rows(rows)
+        self._fit_detail_table_height()
+        if getattr(self, "_pareto", None) is not None:
+            self._pareto.set_data([(r[0], r[4] + r[5]) for r in rows])
 
     def _all_rows(self):
         """「全部」：按缺陷项聚合所有相机的不良数（同名缺陷跨相机求和），检测项列不拼相机名。
@@ -1376,9 +1468,15 @@ class DefectStatsContainer(QWidget):
             self._select_camera(self._current_cam)
 
     def set_data(self, camera_defects_data):
-        """整体替换缺陷数据（时段切换 / 实时累计时调用）。"""
-        self._data = camera_defects_data
-        self._defect_types = [d[0] for d in next(iter(camera_defects_data.values()), [])]
+        """整体替换缺陷数据（时段切换 / 实时累计时调用）。
+
+        2026-12-10 修复：收到新数据即退出「统计清零」空表态（此前停止态清零后
+        `_cleared` 一直为 True，运行中详情表始终为空）。
+        """
+        self._cleared = False
+        # 相机7/相机8 隐藏：只保留前 6 路参与聚合与详情
+        self._data = visible_defect_data(camera_defects_data)
+        self._defect_types = [d[0] for d in next(iter(self._data.values()), [])]
         self._update_chart()
         self._refresh_detail()
 
@@ -1400,6 +1498,8 @@ class DefectStatsContainer(QWidget):
         ]
         self._chart.update()
         self._detail_table.clear_all()
+        if getattr(self, "_pareto", None) is not None:
+            self._pareto.set_data([])
         # 清空饼图右侧图例
         while self._legend_layout.count():
             item = self._legend_layout.takeAt(0)
@@ -1409,6 +1509,409 @@ class DefectStatsContainer(QWidget):
         # 图例缓存失效：下次刷新会重建表头与数据行
         self._legend_header_built = False
         self._legend_row_count = -1
+
+
+class DefectParetoChart(QWidget):
+    """缺陷柏拉图（2026-12-10 需求）：柱状图（各缺陷数量，左轴）+ 累计占比折线（右轴）。
+
+    仿参考图：柱体按数量降序排列，折线为累计百分比，末端 100%；
+    每个柱顶标注数量、折线节点标注累计百分比，右侧 0%~100% 刻度。
+    X 轴缺陷名斜置（45°/60°/75° 自适应）完整显示，不再截断。
+    set_data([(缺陷名, 数量), ...]) 刷新，内部按数量降序并计算累计占比。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._data = []
+        self.setMinimumHeight(200)
+        register_restyle(self._restyle)
+
+    def set_data(self, data):
+        """data: [(缺陷名, 数量), ...]；按数量降序，末项可含「其他」。"""
+        items = [(str(name), max(0, int(v))) for name, v in data]
+        items.sort(key=lambda x: x[1], reverse=True)
+        self._data = items
+        self.update()
+
+    def data(self):
+        """返回绘制后的 [(名称, 数量, 累计占比), ...]，供回归断言校验。"""
+        total = sum(v for _, v in self._data) or 1
+        acc, out = 0, []
+        for name, v in self._data:
+            acc += v
+            out.append((name, v, acc / total * 100))
+        return out
+
+    def _restyle(self):
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(self.rect(), QColor(COLORS["bg_card"]))
+        if not self._data:
+            return
+        f = QFont("Microsoft YaHei")
+        f.setPixelSize(9)
+        p.setFont(f)
+        total = sum(v for _, v in self._data) or 1
+        pad_l, pad_r, pad_t = 42, 40, 30
+        plot_w = max(10, w - pad_l - pad_r)
+        n = len(self._data)
+        slot = plot_w / n
+        # 2026-12-10 修订（V3.8.5.45）：X 轴缺陷名改为斜置并完整显示（不再截断为 5 个字）。
+        # 斜置角度按每格宽度自适应：格子越窄越接近竖直，保证相邻名称互不重叠；
+        # 底部留白按最长名称在斜向上的投影高度自适应。
+        _fm_lbl = QFontMetrics(f)
+        _lbl_w = max((_fm_lbl.horizontalAdvance(str(nm)) for nm, _ in self._data), default=0)
+        if slot >= _lbl_w * 0.72:
+            _lbl_deg = 45
+        elif slot >= _lbl_w * 0.5:
+            _lbl_deg = 60
+        else:
+            _lbl_deg = 75
+        _sin = math.sin(math.radians(_lbl_deg))
+        pad_b = int(min(96, max(46, _lbl_w * _sin + 22)))
+        plot_h = max(10, h - pad_t - pad_b)
+        max_v = max(v for _, v in self._data) or 1
+
+        for i in range(5):
+            ratio = i / 4.0
+            y = int(pad_t + plot_h * (1 - ratio))
+            p.setPen(QPen(QColor(COLORS["border"]), 1))
+            p.drawLine(pad_l, y, pad_l + plot_w, y)
+            p.setPen(QColor(COLORS["text_secondary"]))
+            p.drawText(QRect(2, y - 8, pad_l - 4, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       str(int(max_v * ratio)))
+            p.drawText(QRect(pad_l + plot_w + 4, y - 8, pad_r - 6, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       f"{int(ratio * 100)}%")
+
+        bar_w = max(3, int(slot * 0.58))
+        acc, pts = 0, []
+        for i, (name, v) in enumerate(self._data):
+            cx = int(pad_l + slot * (i + 0.5))
+            bh = int(plot_h * v / max_v)
+            p.fillRect(cx - bar_w // 2, pad_t + plot_h - bh,
+                       bar_w, bh, QColor("#4261FF"))
+            p.setPen(QColor(COLORS["accent_blue"]))
+            p.drawText(QRect(cx - int(slot) // 2 - 3, pad_t + plot_h - bh - 17,
+                             int(slot) + 6, 16),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                       str(v))
+            # 斜置显示完整缺陷名：以刻度点为锚点向左下方展开（右对齐到锚点）
+            p.setPen(QColor(COLORS["text_secondary"]))
+            p.save()
+            p.translate(cx + 3, pad_t + plot_h + 5)
+            p.rotate(-_lbl_deg)
+            p.drawText(QRect(-int(_lbl_w) - 8, -2, int(_lbl_w) + 8, 18),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       str(name))
+            p.restore()
+            acc += v
+            pts.append((cx, int(pad_t + plot_h * (1 - acc / total))))
+
+        if pts:
+            p.setPen(QPen(QColor(COLORS["accent_yellow"]), 2))
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(a[0], a[1], b[0], b[1])
+            acc = 0
+            for (cx, cy), (name, v) in zip(pts, self._data):
+                acc += v
+                p.setBrush(QColor(COLORS["accent_yellow"]))
+                p.drawEllipse(cx - 3, cy - 3, 6, 6)
+                p.setPen(QColor(COLORS["accent_yellow"]))
+                p.drawText(QRect(cx - int(slot) // 2 - 4, cy - 19,
+                                 int(slot) + 8, 16),
+                           Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                           f"{acc / total * 100:.0f}%")
+
+
+def _near7_product_label(owner):
+    """当前检索型号标签（未选产品时返回「全部型号」）。"""
+    sel = getattr(owner, "_stat_filter_products", None) or []
+    if not sel:
+        return "全部型号"
+    if len(sel) == 1:
+        p = sel[0]
+        return p.get("封装规格") or p.get("model") or str(p)
+    return f"{len(sel)} 个型号"
+
+
+def update_near7_nav(owner):
+    """按「是否有检索结果 + 统计方式 + 饼图/详情」决定批次/每天良率翻页控件的显示。
+
+    2026-12-10 需求⑤：只有完成「近7日」或「指定时间段」检索后才有批次/每天良率
+    内容；并且只在「按剔除口统计 → 饼图」视图下显示翻页控件，切到「详情」或
+    「按缺陷项统计」时隐藏，保证原有详情统计与展示完全不变。
+    """
+    nav = getattr(owner, "_near7_nav", None)
+    stack = getattr(owner, "_inner_stack", None)
+    if nav is None or stack is None:
+        return
+    show = (
+        bool(getattr(owner, "_near7_mode", False))
+        and getattr(owner, "_chart_view_mode", "pie") == "pie"
+        and getattr(owner, "stat_mode", "按剔除口统计") == "按剔除口统计"
+    )
+    nav.set_period_label(getattr(owner, "_near7_period_label", "") or "")
+    nav.setVisible(show)
+    if show:
+        nav.set_page(0)      # 进入饼图视图固定从第 1 页「饼图」开始
+    else:
+        nav.refresh()
+
+
+def apply_near7_view(owner, period):
+    """按检索结果切换查图区页面：饼图 / 详情 + 批次、每天良率两页。
+
+    2026-12-10 修订（V3.8.5.47，需求⑤）：「近7日」与「指定时间段」点击「检索」
+    后，查图区（按剔除口统计 - 饼图）均提供「每批次良率 / 每天良率」两页，
+    由图表上方的 ‹ › 翻页控件切换；点「详情」或切到按缺陷项统计时翻页控件隐藏、
+    详情保持原有统计与展示。未完成检索（仅切换下拉框）或其它时段恢复原有
+    「饼图 / 详情」两页结构。StatisticsPanel 与 ProductionView 两处统计卡片共用本
+    函数，保证行为一致。
+    """
+    stack = getattr(owner, "_inner_stack", None)
+    batch = getattr(owner, "_near7_batch_chart", None)
+    day = getattr(owner, "_near7_day_chart", None)
+    detail = getattr(owner, "_reject_detail_view", None)
+    if stack is None or batch is None or day is None:
+        return
+    # 仅当该时段是「本次检索」的结果时才展示趋势页
+    trend = None
+    if getattr(owner, "_yield_trend_period", None) == period:
+        trend = _SEARCH_YIELD_TRENDS.get(period)
+    if trend is not None:
+        period_label, batch_data, day_data = trend
+        label = _near7_product_label(owner)
+        batch.title = f"{period_label}每个批次良率（{label}）"
+        day.title = f"{period_label}每天良率（{label}）"
+        batch.set_data(batch_data)
+        day.set_data(day_data)
+        if stack.indexOf(batch) < 0:
+            stack.addWidget(batch)
+        if stack.indexOf(day) < 0:
+            stack.addWidget(day)
+        # 详情页固定排到最后，保证前三页恒为 饼图 / 每批次良率 / 每天良率
+        if detail is not None and stack.indexOf(detail) >= 0:
+            stack.addWidget(detail)
+        owner._near7_mode = True
+        owner._near7_period_label = period_label
+    else:
+        for w in (batch, day):
+            if stack.indexOf(w) >= 0:
+                stack.removeWidget(w)
+        if detail is not None and stack.indexOf(detail) < 0:
+            stack.insertWidget(1, detail)
+        owner._near7_mode = False
+        owner._near7_period_label = ""
+        stack.setCurrentIndex(0)
+    update_near7_nav(owner)
+
+
+class PageStack(QStackedWidget):
+    """近7日查图区的多页容器（饼图 / 每批次良率 / 每天良率）。
+
+    2026-12-10 修订（V3.8.5.45）：此前用鼠标左键左右拖动切换页面，现场反馈
+    拖动会卡死、且没有任何可见入口（用户找不到良率趋势图）。现改为纯容器，
+    不再拦截鼠标事件，翻页统一由 Near7PageNav（‹ › 按钮）驱动。
+    """
+
+
+class Near7PageNav(QWidget):
+    """查图区翻页控件：‹ 页名 页码 ›。
+
+    2026-12-10 修订（V3.8.5.45）：趋势图此前只能靠拖动切换、用户完全找不到，
+    现改为显式左右箭头按钮 + 当前页名/页码，仅在完成「近7日」或「指定时间段」
+    检索且处于「按剔除口统计 - 饼图」时显示。
+    2026-12-10 修订（V3.8.5.47）：查图区新增「详情」页（排在趋势页之后），
+    故翻页只在 `_pages` 指定的前三页（饼图 / 每批次良率 / 每天良率）之间循环，
+    页名前缀随时段变化（近7日 / 指定时间段）。
+    """
+
+    PAGE_NAMES = ("饼图", "每批次良率", "每天良率")
+
+    def __init__(self, stack, parent=None):
+        super().__init__(parent)
+        self._stack = stack
+        # 翻页作用的三页在 stack 中的下标；详情页不在其中，故不会被翻到
+        self._pages = [0, 1, 2]
+        self._period_label = ""
+        self.setVisible(False)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.btn_prev = QPushButton("‹")
+        self.btn_next = QPushButton("›")
+        for b in (self.btn_prev, self.btn_next):
+            b.setFixedSize(20, 22)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background-color: {COLORS['bg_panel']}; "
+                f"color: {COLORS['text_primary']}; border: 1px solid {COLORS['border']}; "
+                f"border-radius: 4px; font-size: 13px; padding: 0; }}"
+                f"QPushButton:hover {{ background-color: {COLORS['accent_orange']}; "
+                f"color: white; }}")
+        self.lbl_page = QLabel("")
+        self.lbl_page.setStyleSheet(
+            f"color: {COLORS['accent_orange']}; font-size: 11px; font-weight: bold;")
+        self.lbl_page.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.btn_prev.clicked.connect(lambda: self.step(-1))
+        self.btn_next.clicked.connect(lambda: self.step(1))
+        lay.addWidget(self.btn_prev)
+        lay.addWidget(self.lbl_page)
+        lay.addWidget(self.btn_next)
+        self.refresh()
+
+    def set_period_label(self, text):
+        """设置页码前缀（近7日 / 指定时间段）。"""
+        self._period_label = str(text or "")
+
+    def page_name(self, index=None):
+        i = self.current_page() if index is None else int(index)
+        return self.PAGE_NAMES[i] if 0 <= i < len(self.PAGE_NAMES) else f"第 {i + 1} 页"
+
+    def current_page(self):
+        """当前 stack 页在 `_pages` 中的逻辑序号（不在其中时按第 1 页处理）。"""
+        idx = self._stack.currentIndex()
+        return self._pages.index(idx) if idx in self._pages else 0
+
+    def step(self, delta):
+        n = len(self._pages)
+        if n <= 1:
+            return
+        self.set_page((self.current_page() + delta) % n)
+
+    def set_page(self, index):
+        i = int(index)
+        if 0 <= i < len(self._pages):
+            self._stack.setCurrentIndex(self._pages[i])
+        self.refresh()
+
+    def refresh(self):
+        n = len(self._pages)
+        i = self.current_page()
+        prefix = self._period_label or "良率"
+        self.lbl_page.setText(f"{prefix} {i + 1}/{n} {self.page_name(i)}")
+        self.btn_prev.setToolTip(f"上一页：{self.page_name((i - 1) % n) if n else ''}")
+        self.btn_next.setToolTip(f"下一页：{self.page_name((i + 1) % n) if n else ''}")
+
+
+class YieldTrendChart(QWidget):
+    """良率趋势图（QPainter 自绘柱状 + 数值标注）。
+
+    2026-12-10 需求：「近7日」检索后显示每个批次 / 每天的良率趋势。
+    set_data([(标签, 良率百分比), ...]) 即可刷新；Y 轴按数据范围自适应，
+    便于观察 95%~97% 之间的小幅波动。
+    """
+
+    def __init__(self, title="", parent=None):
+        super().__init__(parent)
+        self.title = title
+        self._data = []
+        # 斜置 X 轴标签需要底部空间，最小高度 180 → 200，避免柱体被压扁
+        self.setMinimumHeight(200)
+        register_restyle(self._restyle)
+
+    def set_data(self, data):
+        self._data = list(data)
+        self.update()
+
+    def _restyle(self):
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.fillRect(self.rect(), QColor(COLORS["bg_card"]))
+        if not self._data:
+            return
+
+        f = QFont("Microsoft YaHei")
+        f.setPixelSize(10)
+        p.setFont(f)
+        # 标题
+        p.setPen(QColor(COLORS["text_primary"]))
+        p.drawText(QRect(8, 4, w - 16, 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   self.title)
+
+        pad_l, pad_r, pad_t = 44, 12, 30
+        plot_w = max(10, w - pad_l - pad_r)
+        n = len(self._data)
+        slot = plot_w / n
+        # 2026-12-10 修订（V3.8.5.45）：X 轴标签同样斜置绘制并完整显示
+        # （此前只取后半段「批次A」、且横排会互相挤叠）。斜置角度按每格宽度自适应，
+        # 底部留白按最长标签的斜向投影自适应。
+        _labels = [str(lb) for lb, _ in self._data]
+        _fm_lbl = QFontMetrics(f)
+        _lbl_w = max((_fm_lbl.horizontalAdvance(s) for s in _labels), default=0)
+        if slot >= _lbl_w * 0.72:
+            _lbl_deg = 45
+        elif slot >= _lbl_w * 0.5:
+            _lbl_deg = 60
+        else:
+            _lbl_deg = 75
+        _sin = math.sin(math.radians(_lbl_deg))
+        pad_b = int(min(86, max(30, _lbl_w * _sin + 14)))
+        plot_h = max(10, h - pad_t - pad_b)
+        vals = [float(v) for _, v in self._data]
+        lo, hi = min(vals), max(vals)
+        lo = max(0.0, lo - 0.8)
+        hi = min(100.0, hi + 0.8)
+        if hi - lo < 2.0:
+            mid = (lo + hi) / 2.0
+            lo, hi = mid - 1.0, mid + 1.0
+
+        def y_of(v):
+            return int(pad_t + plot_h * (hi - v) / (hi - lo))
+
+        # 水平网格线 + 左轴刻度（良率 %）
+        p.setPen(QPen(QColor(COLORS["border"]), 1))
+        for i in range(4):
+            v = lo + (hi - lo) * i / 3.0
+            y = y_of(v)
+            p.drawLine(pad_l, y, pad_l + plot_w, y)
+            p.setPen(QColor(COLORS["text_secondary"]))
+            p.drawText(QRect(4, y - 8, pad_l - 8, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       f"{v:.1f}%")
+            p.setPen(QPen(QColor(COLORS["border"]), 1))
+
+        # 柱体 + 顶部数值 + X 轴标签
+        bar_w = max(3, int(slot * 0.62))
+        for i, (label, value) in enumerate(self._data):
+            v = float(value)
+            cx = int(pad_l + slot * (i + 0.5))
+            top = y_of(v)
+            p.fillRect(cx - bar_w // 2, top, bar_w,
+                       pad_t + plot_h - top,
+                       QColor(COLORS["accent_blue"]))
+            p.setPen(QColor(COLORS["accent_blue"]))
+            # slot 为浮点（plot_w / n），QRect 只接受整数：必须先取整，
+            # 否则 paintEvent 内抛 TypeError 会让整机崩溃（现场「切到近7日就闪退」的根因）。
+            p.drawText(QRect(cx - int(slot) // 2 - 4, top - 17,
+                             int(slot) + 8, 16),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                       f"{v:.1f}")
+            # 斜置显示完整标签：以刻度点为锚点向左下方展开（右对齐到锚点）
+            p.setPen(QColor(COLORS["text_secondary"]))
+            p.save()
+            p.translate(cx + 3, pad_t + plot_h + 5)
+            p.rotate(-_lbl_deg)
+            p.drawText(QRect(-int(_lbl_w) - 8, -2, int(_lbl_w) + 8, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       _labels[i])
+            p.restore()
+
+        # X 轴基线
+        p.setPen(QPen(QColor(COLORS["border"]), 1))
+        p.drawLine(pad_l, pad_t + plot_h, pad_l + plot_w, pad_t + plot_h)
 
 
 class RejectDetailView(QWidget):
@@ -1449,7 +1952,22 @@ class RejectDetailView(QWidget):
         self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.setStyleSheet(self._table_style())
-        lay.addWidget(self.table)
+        # 2026-12-10 修订（V3.8.5.45）：缺陷柏拉图只保留在「按缺陷项统计-详情」页，
+        # 本页（按剔除口统计-详情）只显示按相机统计表；表格仍放入滚动区，
+        # 面板高度不足时可下拉查看全部相机行。
+        _rej_scroll = QScrollArea()
+        _rej_scroll.setWidgetResizable(True)
+        _rej_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        _rej_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }")
+        _rej_content = QWidget()
+        _rej_content.setStyleSheet(f"background-color: {COLORS['bg_card']};")
+        _rej_lay = QVBoxLayout(_rej_content)
+        _rej_lay.setContentsMargins(0, 0, 0, 0)
+        _rej_lay.setSpacing(6)
+        _rej_lay.addWidget(self.table)
+        _rej_scroll.setWidget(_rej_content)
+        lay.addWidget(_rej_scroll, 1)
         self.setStyleSheet(f"background-color: {COLORS['bg_card']};")
         self._rows = []
         register_restyle(self._restyle)
@@ -1487,6 +2005,13 @@ class RejectDetailView(QWidget):
             self.table.setVerticalHeaderItem(r, QTableWidgetItem(cam))
             for c, txt in enumerate(item[1:]):
                 self.table.setItem(r, c, self._cell(txt, colors[c]))
+        self._fit_table_height()
+
+    def _fit_table_height(self):
+        """按行数撑高详情表，使滚动区内完整显示 8 个相机行。"""
+        rh = self.table.verticalHeader().defaultSectionSize() or 30
+        hh = self.table.horizontalHeader().height() or 28
+        self.table.setFixedHeight(hh + rh * max(1, self.table.rowCount()) + 6)
 
     def update_values(self, rows):
         """增量刷新（调试界面统计镜像用）。"""
@@ -1574,7 +2099,7 @@ def _product_display_label(p: dict) -> str:
     """产品下拉筛选项显示名：
 
     - 优先使用「自定义类型 + 自定义型号」（两者或其一非空时）；
-    - 自定义为空则回退到「产品类型 + 产品型号」（如「电容 0402」）。
+    - 自定义为空则回退到「产品类型 + 封装规格」（如「电容 0402」）。
     """
     if not isinstance(p, dict):
         return "未命名产品"
@@ -1740,7 +2265,7 @@ class _ReportExportMixin:
                 joined = "、".join(labels)
                 return {
                     "产品类型": joined if len(labels) == 1 else f"{joined}（共{len(labels)}项）",
-                    "产品型号": "多选筛选" if len(labels) > 1 else (
+                    "封装规格": "多选筛选" if len(labels) > 1 else (
                         (flt[0].get("custom_model_display") or "").strip()
                         or str(flt[0].get("product_model", "") or "").strip() or "0402"),
                     "产品料号": "—",
@@ -1761,7 +2286,7 @@ class _ReportExportMixin:
             lot = (lot_edit.text() or "").strip()
         return {
             "产品类型": ptype or "电容",
-            "产品型号": pmodel or "0402",
+            "封装规格": pmodel or "0402",
             "产品料号": pn or "—",
             "产品批号": lot or "—",
         }
@@ -1833,6 +2358,8 @@ class _ReportExportMixin:
                 cb.blockSignals(True)
                 cb.setCurrentText("当前运行")
                 cb.blockSignals(False)
+            # 退出检索：批次/每天良率趋势页一并收起
+            self._yield_trend_period = None
             self._set_period("当前运行")
             return
         period = self._search_period()
@@ -1870,6 +2397,8 @@ class _ReportExportMixin:
             save_period_times(self.period_times)
         # 冻结统计显示：周期刷新不再改写统计数据，直到切回「当前运行」
         self._stat_frozen = True
+        # 「近7日 / 指定时间段」检索后才有批次、每天良率趋势页
+        self._yield_trend_period = period if period in _SEARCH_YIELD_TRENDS else None
         self._set_period(period)
         # 进入「返回」模式：按钮变「返回」，再次点击恢复默认统计状态
         if getattr(self, "_mirror_owner", None) is not None:
@@ -1903,6 +2432,10 @@ class StatsPanel(_ReportExportMixin, QFrame):
         self._stat_frozen = False
         # 检索按钮「返回」模式：点「检索」后按钮变「返回」，再点恢复默认统计状态
         self._search_return_mode = False
+        # 良率趋势页（批次/每天）仅在本次检索时段为「近7日 / 指定时间段」时展示
+        self._yield_trend_period = None
+        self._near7_period_label = ""
+        self._near7_mode = False
         # 产品筛选（检索按钮左侧多选下拉）当前勾选的产品列表
         self._stat_filter_products = []
         self._live = False
@@ -1931,7 +2464,7 @@ class StatsPanel(_ReportExportMixin, QFrame):
         frow = QHBoxLayout()
         frow.setSpacing(8)
         cb = QComboBox()
-        cb.addItems(["当前运行", "指定时间段", "白班", "中班", "晚班"])
+        cb.addItems(["当前运行", "指定时间段", "白班", "中班", "晚班", "近7日"])
         cb.setMinimumHeight(28)
         cb.setStyleSheet("font-family: 'Microsoft YaHei'; font-size: 9px;")
         cb.currentTextChanged.connect(
@@ -2008,7 +2541,10 @@ class StatsPanel(_ReportExportMixin, QFrame):
         container_layout.setContentsMargins(0, 0, 0, 0)
         container_layout.setSpacing(6)
 
-        self._inner_stack = QStackedWidget()
+        self._near7_mode = False
+        self._inner_stack = PageStack()
+        # 近7日翻页控件（默认隐藏，进入近7日时段才显示在饼图/详情按钮左侧）
+        self._near7_nav = Near7PageNav(self._inner_stack)
 
         donut_page = QWidget()
         donut_page.setStyleSheet(f"background-color: {COLORS['bg_card']};")
@@ -2031,6 +2567,9 @@ class StatsPanel(_ReportExportMixin, QFrame):
         # 详情页：各相机不同剔除口的数量及比例（与生产运行界面「详情」一致）
         self._reject_detail_view = RejectDetailView()
         self._inner_stack.addWidget(self._reject_detail_view)
+        # 近7日趋势页（批次 / 每天）：仅「近7日」时段入栈，三页可左右滑动切换
+        self._near7_batch_chart = YieldTrendChart("近7日每个批次良率")
+        self._near7_day_chart = YieldTrendChart("近7日每天良率")
 
         container_layout.addWidget(self._inner_stack, 1)
         self.chart_stack.addWidget(chart_container)
@@ -2081,6 +2620,7 @@ class StatsPanel(_ReportExportMixin, QFrame):
         # 饼图 / 详情 切换按钮行（按钮已在上方创建）：置于图表区上方（与卡片标题栏右侧一致）
         toggle_row = QHBoxLayout()
         toggle_row.setSpacing(6)
+        toggle_row.addWidget(self._near7_nav)
         toggle_row.addStretch(1)
         toggle_row.addWidget(self._btn_pie)
         toggle_row.addWidget(self._btn_detail)
@@ -2177,9 +2717,18 @@ class StatsPanel(_ReportExportMixin, QFrame):
             # 缺陷项统计容器：饼图（聚合缺陷分布）+ 详情（逐相机 SPC 七列）
             self.defect_stats_view.set_view(mode)
         else:
-            self._inner_stack.setCurrentIndex(0 if mode == "pie" else 1)
-            if mode == "detail":
-                self._refresh_reject_detail()
+            if getattr(self, "_near7_mode", False):
+                # 检索结果三页由 ‹ › 翻页控件切换；「详情」保持原有统计展示
+                update_near7_nav(self)
+                if mode == "detail":
+                    idx = self._inner_stack.indexOf(self._reject_detail_view)
+                    if idx >= 0:
+                        self._inner_stack.setCurrentIndex(idx)
+                    self._refresh_reject_detail()
+            else:
+                self._inner_stack.setCurrentIndex(0 if mode == "pie" else 1)
+                if mode == "detail":
+                    self._refresh_reject_detail()
 
     def _style_chart_view_button(self, btn, active):
         if active:
@@ -2219,6 +2768,8 @@ class StatsPanel(_ReportExportMixin, QFrame):
             self._set_chart_view("pie")
         for name, btn in self.stat_mode_buttons.items():
             self._style_mode_button(btn, name == mode)
+        # 批次/每天良率翻页控件仅在「按剔除口统计 - 饼图」下显示
+        update_near7_nav(self)
 
     def _build_reject_detail_rows(self, data, stats):
         """由当前「按剔除口统计」环形图与各相机统计，生成详情明细行。
@@ -2429,6 +2980,7 @@ class StatsPanel(_ReportExportMixin, QFrame):
             self._search_return_mode = False
         self._refresh_search_btn()
         pd = PERIOD_DATA[period]
+        apply_near7_view(self, period)
         self._kpi_example = pd["kpi"]
         self._period_yield = pd["yield"]
         if self._live:
@@ -2641,15 +3193,14 @@ class StatsPanel(_ReportExportMixin, QFrame):
 
     def _build_live_cam_stats(self, total, good, bad):
         rechk_rate = self._live_rechk_pct()
-        weights = [_CAM_WEIGHTS[f"相机{i}"] for i in range(1, 9)]
-        # 把「全局总数 / 全局不良数」按相机权重（整数）拆分到 8 路相机，
+        weights = [_CAM_WEIGHTS[c] for c in VISIBLE_CAMERAS]
+        # 把「全局总数 / 全局不良数」按相机权重（整数）拆分到界面可见的 6 路相机，
         # 保证各相机之和严格等于全局总数 / 全局不良数（与 KPI、环形图口径一致），
         # 各相机「总数 = 良品数 + 不良品数」且逐相机良率围绕全局良品率波动。
         cam_total = _distribute(total, weights)
         cam_bad = _distribute(bad, weights)
         out = {}
-        for i in range(8):
-            cam = f"相机{i + 1}"
+        for i, cam in enumerate(VISIBLE_CAMERAS):
             ct = cam_total[i]
             cbad = cam_bad[i]
             cgood = ct - cbad
@@ -2665,12 +3216,12 @@ class StatsPanel(_ReportExportMixin, QFrame):
         return out
 
     def _build_live_defects(self, bad):
-        weights = [_CAM_WEIGHTS[f"相机{i}"] for i in range(1, 9)]
+        weights = [_CAM_WEIGHTS[c] for c in VISIBLE_CAMERAS]
         # 与 _build_live_cam_stats 同一口径拆分相机不良数，保证各相机之和=全局不良数
         cam_bad = _distribute(bad, weights)
         sum_base = sum(_DEFECT_BASE.values()) or 1
         out = {}
-        for i, cam in enumerate([f"相机{i}" for i in range(1, 9)]):
+        for i, cam in enumerate(VISIBLE_CAMERAS):
             cbad = cam_bad[i]
             # 按缺陷基准权重把该相机的不良数拆到各缺陷项，保证各缺陷项之和=相机不良数
             dist = _distribute(
@@ -2683,6 +3234,18 @@ class StatsPanel(_ReportExportMixin, QFrame):
 
 
 # 设备详细信息弹窗：展示用户中心「设备配置」内的全部设备信息
+_PERF_TIPS = {
+    "cpk": ("CPK（过程能力指数）：衡量制程稳定满足规格的能力，≥1.33 一般视为过程能力充足。\n"
+            "操作建议：低于 1.33 时检查设备精度与来料波动，必要时重新校准相机或核对规格上下限。"),
+    "ppm": ("PPM（百万不良率）：每 100 万件产品中的不良件数，数值越低越好。\n"
+            "操作建议：PPM 偏高时查看高发缺陷项与剔除口，排查检测参数/阈值并优化剔除逻辑。"),
+    "fty": ("FTY（首次良率）：未经返修一次性通过检测的比例。\n"
+            "操作建议：FTY 下降时关注设备状态与来料一致性，定位主要缺陷后调整工艺或检测方案。"),
+    "oee": ("OEE（设备综合效率）：时间开动率 × 性能开动率 × 良品率。\n"
+            "操作建议：OEE 偏低时分析停机、降速与不良损失，优先减少非计划停机并提升良率。"),
+}
+
+
 _DEVICE_EXAMPLES = {
     "设备型号": "VI-3000S",
     "出厂日期": "2025-01-20",
@@ -2714,21 +3277,37 @@ class DeviceDetailDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
+        self._tabs = QTabWidget()
+        self._tabs.setStyleSheet(
+            f"QTabWidget::pane {{ border: 1px solid {COLORS['border']}; "
+            f"background: {COLORS['bg_dark']}; }}"
+            f"QTabBar::tab {{ background: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_secondary']}; padding: 5px 14px; font-size: 12px; }}"
+            f"QTabBar::tab:selected {{ background: {COLORS['bg_card']}; "
+            f"color: {COLORS['text_primary']}; }}")
+        root.addWidget(self._tabs, 1)
 
         dc = dict(manager.device_code) if manager is not None else {}
+        # 设备配置里没有的字段保留示例值兜底（此前用空串覆盖，弹窗多项显示「—」）
         merged = dict(_DEVICE_EXAMPLES)
-        merged.update({k: dc.get(k, "") for k in
-                       ["设备编码", "设备名称", "设备型号", "出厂日期", "设备功率"]})
+        for _k in ["设备编码", "设备名称", "设备型号", "出厂日期", "设备功率"]:
+            if str(dc.get(_k, "") or "").strip():
+                merged[_k] = dc[_k]
         rows = [
             (k, merged.get(k, "")) for k in
             ["设备编码", "设备名称", "设备型号", "出厂日期", "设备功率"]
         ]
 
         card = QFrame()
+        # 2026-12-10 修订（V3.8.5.45）：样式表必须用 #objectName 选择器。
+        # 无选择器的样式会级联给所有子 QLabel，其 border/padding(12px) 把标签文字
+        # 挤成 0 高度——弹窗里只剩一排空框、设备信息整体「消失」。
+        card.setObjectName("devInfoCard")
         card.setStyleSheet(
-            f"background-color: {COLORS['bg_panel']}; border: 1px solid {COLORS['border']}; "
-            f"border-radius: 6px; padding: 12px;")
+            f"#devInfoCard {{ background-color: {COLORS['bg_panel']}; "
+            f"border: 1px solid {COLORS['border']}; border-radius: 6px; }}")
         cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 12, 12, 12)
         cl.setSpacing(10)
         # 第一列（标签）宽度按最长标签文字实测，保证完整显示不被截断
         _fm = QFontMetrics(self._f())
@@ -2749,8 +3328,98 @@ class DeviceDetailDialog(QDialog):
             r.addWidget(k)
             r.addWidget(v, 1)
             cl.addLayout(r)
-        root.addWidget(card)
-        root.addStretch()
+        info_page = QWidget()
+        info_page.setStyleSheet(f"background-color: {COLORS['bg_dark']};")
+        info_lay = QVBoxLayout(info_page)
+        info_lay.setContentsMargins(0, 0, 0, 0)
+        info_lay.addWidget(card)
+        info_lay.addStretch()
+        self._tabs.addTab(info_page, "设备信息")
+
+        # 设备当前性能页（2026-12-10 需求）：CPK / PPM / FTY / OEE 随设备启停实时刷新
+        self._perf_values = {}
+        self._perf_labels = {}
+        can_perf = False
+        owner = parent
+        if owner is not None and hasattr(owner, "permission_check"):
+            try:
+                can_perf = bool(owner.permission_check("production_report"))
+            except Exception:
+                can_perf = False
+        # 无父窗口（独立使用 / 单元测试）时按有权限展示，保证指标可见；
+        # 有父窗口则严格按权限，无权限用户不显示该子页面。
+        if owner is None or can_perf:
+            perf_page = QWidget()
+            perf_page.setStyleSheet(f"background-color: {COLORS['bg_dark']};")
+            perf_lay = QVBoxLayout(perf_page)
+            perf_lay.setContentsMargins(4, 4, 4, 4)
+            perf_lay.setSpacing(0)
+            # 指标：(键, 标题, 副标题, 初始值)
+            metrics = [
+                ("cpk", "CPK", "过程能力充足", "1.42"),
+                ("ppm", "PPM", "百万不良率", "238"),
+                ("fty", "FTY", "首次良率", "98.2%"),
+                ("oee", "OEE", "设备综合效率", "87.4%"),
+            ]
+            _fm2 = QFontMetrics(self._f(True))
+            _title_w = max(_fm2.horizontalAdvance(t) for _, t, _, _ in metrics) + 18
+            for key, title, sub, init in metrics:
+                row = QFrame()
+                # 同前：用 #objectName 限定样式，避免 padding/border 级联到子标签
+                row.setObjectName("perfRow")
+                row.setStyleSheet(
+                    f"#perfRow {{ border: none; "
+                    f"border-bottom: 1px solid {COLORS['border']}; }}")
+                hl = QHBoxLayout(row)
+                hl.setContentsMargins(2, 4, 2, 4)
+                left = QVBoxLayout()
+                left.setSpacing(0)
+                title_row = QHBoxLayout()
+                title_row.setSpacing(6)
+                t = QLabel(title)
+                t.setFont(self._f(True))
+                t.setStyleSheet(f"color: {COLORS['text_primary']};")
+                t.setFixedWidth(_title_w)
+                title_row.addWidget(t)
+                # 问号图标：悬浮显示该指标含义与操作建议
+                help_lbl = QLabel("?")
+                help_lbl.setFixedSize(15, 15)
+                help_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                help_lbl.setStyleSheet(
+                    f"border: 1px solid {COLORS['text_secondary']}; border-radius: 7px; "
+                    f"color: {COLORS['text_secondary']}; font-size: 9px; "
+                    f"background-color: transparent;")
+                help_lbl.setToolTip(_PERF_TIPS.get(key, ""))
+                help_lbl.setCursor(Qt.CursorShape.WhatsThisCursor)
+                title_row.addWidget(help_lbl)
+                title_row.addStretch(1)
+                left.addLayout(title_row)
+                sub_l = QLabel(sub)
+                sub_l.setFont(self._f())
+                sub_l.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9px;")
+                left.addWidget(sub_l)
+                hl.addLayout(left)
+                hl.addStretch(1)
+                val = QLabel(init)
+                # ⚠️ QFont(family, pointSize, weight) 的第二个参数是字号，
+                # 曾误写成 QFont(family, Weight.Bold, 15) 导致字号=700pt、弹窗被撑大
+                # 且数值不可见；此处显式按像素字号设置。
+                _vf = QFont("Microsoft YaHei")
+                _vf.setPixelSize(18)
+                _vf.setWeight(QFont.Weight.Bold)
+                val.setFont(_vf)
+                val.setStyleSheet(f"color: {COLORS['accent_blue']};")
+                val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                hl.addWidget(val)
+                perf_lay.addWidget(row)
+                self._perf_labels[key] = val
+                self._perf_values[key] = init
+            perf_lay.addStretch(1)
+            self._tabs.addTab(perf_page, "设备当前性能")
+            self._perf_timer = QTimer(self)
+            self._perf_timer.timeout.connect(self._refresh_performance)
+            self._perf_timer.start(1000)
+            self._refresh_performance()
 
         close_btn = QPushButton("关闭")
         close_btn.setFixedHeight(32)
@@ -2761,6 +3430,39 @@ class DeviceDetailDialog(QDialog):
             f"QPushButton:hover {{ background-color: #E08A2B; }}")
         close_btn.clicked.connect(self.accept)
         root.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+        # 固定为原弹窗尺寸：新增页签后不被 QTabWidget 的尺寸建议撑大
+        self.setFixedSize(420, 290)
+
+    def _refresh_performance(self):
+        """随设备启停/生产累计刷新 CPK / PPM / FTY / OEE。
+
+        运行态从生产视图的实时计数器推导；停机或无可数据时保持参考基准值，
+        与「停机后保持最后显示数据」的既有约定一致。
+        """
+        if not getattr(self, "_perf_labels", None):
+            return
+        owner = self.parent()
+        total = good = 0
+        playing = False
+        if owner is not None:
+            total = int(getattr(owner, "_live_total", 0) or 0)
+            good = float(getattr(owner, "_live_good", 0) or 0)
+            playing = bool(getattr(owner, "_playing", False))
+        if playing and total > 0:
+            yield_pct = max(0.0, min(100.0, good / total * 100))
+            vals = {
+                "cpk": f"{1.0 + yield_pct / 100 * 0.5:.2f}",
+                "ppm": str(max(0, int((100 - yield_pct) * 10000))),
+                "fty": f"{yield_pct:.1f}%",
+                "oee": f"{min(100.0, yield_pct * 0.9):.1f}%",
+            }
+        else:
+            vals = {"cpk": "1.42", "ppm": "238", "fty": "98.2%", "oee": "87.4%"}
+        for key, label in self._perf_labels.items():
+            txt = vals[key]
+            if txt != self._perf_values.get(key):
+                label.setText(txt)
+                self._perf_values[key] = txt
 
 
 # ---------------------------------------------------------------------------
@@ -2799,7 +3501,7 @@ _REPORT_SHIFTS = ["白班", "中班", "夜班"]
 _REPORT_SHIFT_HOURS = {"白班": (8, 16), "中班": (16, 24), "夜班": (0, 8)}
 
 # 筛选数据四项（示例值取自程序当前配置 / 设备信息，见 _ReportExportMixin._report_product_info）
-_REPORT_FILTER_KEYS = ["产品类型", "产品型号", "产品料号", "产品批号"]
+_REPORT_FILTER_KEYS = ["产品类型", "封装规格", "产品料号", "产品批号"]
 
 
 class ProductionReportDialog(QDialog):
@@ -2989,7 +3691,7 @@ class ProductionReportDialog(QDialog):
         cl.addWidget(self._search_btn)
         lay.addWidget(card)
 
-        # —— 筛选数据 ——（产品类型 / 产品型号 / 产品料号 / 产品批号；示例值取自程序当前配置）
+        # —— 筛选数据 ——（产品类型 / 封装规格 / 产品料号 / 产品批号；示例值取自程序当前配置）
         card2, cl2 = self._card("筛选数据")
         self._filter_cbs = {}
         for key in _REPORT_FILTER_KEYS:
@@ -3100,7 +3802,8 @@ class ProductionReportDialog(QDialog):
         lay.setSpacing(8)
         grid = QGridLayout()
         grid.setSpacing(8)
-        for i in range(8):
+        # 相机7/相机8 隐藏：报表预览只显示前 6 路相机卡片
+        for i in range(VISIBLE_CAMERA_COUNT):
             grid.addWidget(self._camera_card(i), i // 2, i % 2)
         lay.addLayout(grid)
         lay.addStretch(1)
@@ -3366,12 +4069,15 @@ class ProductionReportDialog(QDialog):
         lines += ["", "四、按相机统计",
                   "  相机\t总数\t良品数\t不良品数\t重检数\t良率\t重检率"]
         for cam, dd in self._cam_stats.items():
+            if cam not in VISIBLE_CAMERAS:      # 相机7/相机8 隐藏
+                continue
             lines.append("  {}\t{}\t{}\t{}\t{}\t{}\t{}".format(
                 cam, dd.get("总数", "-"), dd.get("良品数", "-"),
                 dd.get("不良品数", "-"), dd.get("重检数", "-"),
                 dd.get("良率", "-"), dd.get("重检率", "-")))
         lines += ["", "五、相机检测项明细"]
-        for i in range(8):
+        # 相机7/相机8 隐藏：报表只列前 6 路相机
+        for i in range(VISIBLE_CAMERA_COUNT):
             lines.append(f"  相机 1-{i + 1}")
             for nm, sub, base_ms in _REPORT_CAM_ITEMS:
                 nm_text = str(nm).format(f"1-{i + 1}") if "{}" in str(nm) else str(nm)
@@ -3406,6 +4112,51 @@ def open_production_report(parent, period, start, end, kpi, donut, cam_stats,
 class ProductionView(_ReportExportMixin, QWidget):
     """生产运行界面：绝对定位的浮动面板，支持运行时拖拽与缩放。"""
 
+    # 右列（统计信息 / 运行日志）的纵向分配：统计卡占 68%，两卡之间留 16px 间隙。
+    # 相机调试界面右栏复用同一组常量，保证两张卡片在两界面中的高度一致。
+    STATS_RATIO = 0.68
+    RIGHT_GAP = 16
+
+    def _panel_state_path(self):
+        """面板显隐偏好的落盘路径（生产界面 / exe 目录；冒烟测试按 ECV_CONFIG_DIR 隔离）。"""
+        env = os.environ.get("ECV_CONFIG_DIR")
+        if env:
+            base = env
+        elif getattr(sys, "frozen", False) and getattr(sys, "executable", ""):
+            base = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base = os.path.dirname(os.path.abspath(__file__))
+        return os.path.join(base, "panel_state.json")
+
+    def _load_log_card_visible(self):
+        """读取「运行日志」卡片显隐偏好：默认隐藏（2026-12-10 需求）。"""
+        try:
+            with open(self._panel_state_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return bool(data.get("log_card_visible", False))
+        except Exception:
+            return False
+
+    def _save_log_card_visible(self, visible):
+        try:
+            with open(self._panel_state_path(), "w", encoding="utf-8") as f:
+                json.dump({"log_card_visible": bool(visible)}, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def set_log_card_visible(self, visible, persist=True):
+        """展开 / 隐藏「运行日志」卡片：隐藏时统计卡自动拉长占满右列。
+
+        显隐状态写入 ``panel_state.json``，重启后保持；权限不足（无 log_manage）
+        时由 MainWindow 强制隐藏，不受此偏好影响。
+        """
+        self._log_card_visible = bool(visible)
+        if len(self.panels) > 4:
+            self.panels[4].setVisible(self._log_card_visible)
+        if persist:
+            self._save_log_card_visible(self._log_card_visible)
+        self._apply_default_layout()
+
     def __init__(self, parent=None, user_manager=None, adv_settings=None):
         super().__init__(parent)
         self.user_manager = user_manager
@@ -3418,6 +4169,10 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._stat_filter_products = []
         # 检索按钮「返回」模式：点「检索」后按钮变「返回」，再点恢复默认统计状态
         self._search_return_mode = False
+        # 良率趋势页（批次/每天）仅在本次检索时段为「近7日 / 指定时间段」时展示
+        self._yield_trend_period = None
+        self._near7_period_label = ""
+        self._near7_mode = False
         # 先初始化播放 / 实时累计状态，避免 _build_panels -> _set_period 引用尚未定义的属性
         self._playing = False
         self._vision_online = True     # 视觉控制器：示例演示默认保持在线
@@ -3465,7 +4220,7 @@ class ProductionView(_ReportExportMixin, QWidget):
     # 面板创建
     # ------------------------------------------------------------------
     def _build_panels(self):
-        self.cam_grid = CameraGrid(CAMERA_NAMES)
+        self.cam_grid = CameraGrid(PV_CAMERA_NAMES)
         # 相机监控面板不显示标题栏（去掉「相机监控」四字及其占用区域），
         # 让相机画布按整体页面高度填充
         cam = FloatPanel("相机监控", self, min_w=460, min_h=640, show_header=False)
@@ -3525,20 +4280,23 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._jog_dlg = None
 
         # ⚠️ 2026-10-09 需求：「玻璃清洁」左侧新增「模拟生产」按钮。
-        # 点击弹出模拟生产设置窗口（开关 + 各相机图片来源路径）。
-        # 设备处于「生产运行中」时该按钮置灰不可点击，停止状态可点击。
+        # 2026-12-10 需求：不再弹窗设置路径——直接读取 output/assets 中的照片，
+        # 6 路相机各把照片运行一遍后结束；设备停止时显示、运行中隐藏。
         self._btn_simulate = QPushButton("模拟生产")
         self._btn_simulate.setFixedHeight(20)
         self._btn_simulate.setMinimumWidth(74)
         self._btn_simulate.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_simulate.setToolTip("模拟生产设置（各相机图片来源路径）")
+        self._btn_simulate.setToolTip("模拟生产（读取 output/assets 中的照片，6 路相机各运行一遍）")
         self._btn_simulate.setFont(QFont("Microsoft YaHei", 9))
         self._style_simulate_btn()
         self._btn_simulate.clicked.connect(self._on_simulate_clicked)
         self._simulate_dlg = None
-        # 模拟生产运行状态：本次运行是否为「模拟生产」，以及批次完成定时器
-        self._sim_run = False
-        self._sim_end_timer = None
+        # 模拟生产运行状态（独立于「设备启动」的生产运行）：节拍定时器 + 照片进度
+        self._simulating = False
+        self._sim_timer = None
+        self._sim_tick = 0
+        self._sim_ticks_total = 0
+        self._sim_last_total = 0
         status.set_header_actions(
             [self._btn_jog, self._btn_simulate, self._btn_glass_clean])
 
@@ -3577,6 +4335,9 @@ class ProductionView(_ReportExportMixin, QWidget):
         ])
 
         self.panels = [cam, info, status, stats, log]
+        # 「运行日志」默认隐藏（状态持久化）：隐藏时由 _apply_default_layout 让统计卡拉长
+        self._log_card_visible = self._load_log_card_visible()
+        log.setVisible(self._log_card_visible)
         register_restyle(self._restyle)
 
     def _restyle(self):
@@ -3621,7 +4382,8 @@ class ProductionView(_ReportExportMixin, QWidget):
         self.panels[0].setGeometry(0, 0, cam_w, H)  # 相机监控（整高）
 
         rx = cam_w + gap
-        rw = W - rx - gap
+        # 2026-12-10 修订：右侧不再留白，面板内容贴窗口右边缘
+        rw = W - rx
         col_w = (rw - gap) // 2
         # 设备状态面板有内容实需宽下限（_status_min_w，按两列最长名称/最宽单位实算）：
         # 状态行是「名称 + 百分比 + 数值 + 单位」四段并排，宽度不足时 Qt 会
@@ -3657,6 +4419,8 @@ class ProductionView(_ReportExportMixin, QWidget):
                 self.panels[2].setMinimumWidth(_st_min_w)
                 self.panels[2].min_w = _st_min_w
         right_w = max(_right_min_w, rw - gap - col_w)
+        # 记录统计信息/运行日志列宽：相机调试界面右栏按此宽度显示（2026-12-10 需求）
+        self._stats_col_w = right_w
 
         # 右侧两列，均占满整高；列内上下两块保留可见间隙
         # 左列：设备信息（上） + 设备运行状态（下，保留间隙）
@@ -3670,15 +4434,30 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 右列：生产统计与检测结果（上） + 运行日志（下，保留间隙）
         # 比例从 0.60 提到 0.68：按缺陷项统计饼图页含 13 行汇总表，需要更大纵向空间
         # 才能避免表格被压到看不到
-        stats_h = int(H * 0.68)
-        self.panels[3].setGeometry(rx + col_w + gap, 0, right_w, stats_h)
-        self.panels[4].setGeometry(rx + col_w + gap, stats_h + gap, right_w,
-                                   H - stats_h - gap)
+        # 运行日志可隐藏（2026-12-10 需求）：隐藏时统计卡占满整列，展开后恢复原比例
+        log_visible = bool(getattr(self, "_log_card_visible", False))
+        # 统计卡内部排版随日志卡显隐切换（2026-12-10 需求）：日志收起、卡片变高时
+        # 筛选行两行（3+3）且放大字号、KPI 两行大字号；日志展开时保持原单行排版。
+        self._apply_stat_ctl_layout(not log_visible)
+        _kg = getattr(self, "kpi_grid", None)
+        if _kg is not None:
+            _kg.set_roomy(not log_visible)
+        stats_h = int(H * self.STATS_RATIO) if log_visible else H
+        # 统计信息 / 运行日志卡片两界面共用（2026-12-10 需求）：卡片被移入相机调试
+        # 界面时不再在此设置绝对位置（否则会以调试页为父坐标系错位），切回本页时重新布局。
+        if self.panels[3].parent() is self:
+            self.panels[3].setGeometry(rx + col_w + gap, 0, right_w, stats_h)
+        if self.panels[4].parent() is self:
+            self.panels[4].setGeometry(rx + col_w + gap, stats_h + gap, right_w,
+                                       max(0, H - stats_h - gap))
+        # 记录两张卡片的实际高度：相机调试界面右栏按同样高度显示（2026-12-10 需求）
+        self._stats_card_h = stats_h
+        self._log_card_h = 0 if not log_visible else max(0, H - stats_h - gap)
         self.cam_grid.relayout()
         # 显式重排每个浮动面板的内部 body，确保内容区域随面板尺寸同步更新
         # （避免 setGeometry 后 body 仍停留在初始/min 尺寸的旧几何，导致内容被裁切或留白）
         for p in self.panels:
-            if hasattr(p, "_layout_internal"):
+            if p.parent() is self and hasattr(p, "_layout_internal"):
                 p._layout_internal()
 
     def resizeEvent(self, event):
@@ -5262,7 +6041,7 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 单相机良率低 / 相机良率差异：遍历各相机实时良率，取最低值与最大-最小差值
         worst_cam_yield = 100.0
         best_cam_yield = 0.0
-        for i in range(8):
+        for i in range(len(VISIBLE_CAMERAS)):
             g = self._live_cam_good[i]
             b = self._live_cam_bad[i]
             tot = g + b
@@ -5856,10 +6635,13 @@ class ProductionView(_ReportExportMixin, QWidget):
         lay.setSpacing(10)
 
         # 统计时段筛选：切换后所有示例数据联动刷新；白班/中班/晚班可设默认起止时间
-        frow = QHBoxLayout()
+        # 2026-12-10 修订：控件不直接入布局，由 _apply_stat_ctl_layout 统一重排——
+        # 「运行日志」收起、统计卡变高时两行各 3 个并放大字号；展开时保持原单行 6 个。
+        frow = QGridLayout()
         frow.setSpacing(8)
+        self._stat_ctl_grid = frow
         cb = QComboBox()
-        cb.addItems(["当前运行", "指定时间段", "白班", "中班", "晚班"])
+        cb.addItems(["当前运行", "指定时间段", "白班", "中班", "晚班", "近7日"])
         cb.setMinimumHeight(28)
         cb.setStyleSheet("font-family: 'Microsoft YaHei'; font-size: 9px;")
         cb.currentTextChanged.connect(
@@ -5871,13 +6653,9 @@ class ProductionView(_ReportExportMixin, QWidget):
         d2 = QLineEdit("结束日期")
         d2.setMinimumHeight(28)
         d2.setStyleSheet("font-family: 'Microsoft YaHei'; font-size: 9px;")
-        frow.addWidget(cb)
-        frow.addWidget(d1, 1)
-        frow.addWidget(d2, 1)
         # 「检索」按钮左侧的产品多选筛选下拉：列出新建过的产品，可复选；选中项随检索生效
         self._product_filter = ProductFilterCombo(provider=lambda: self._resolve_products())
         self._product_filter.selectionChanged.connect(self._on_stat_filter_changed)
-        frow.addWidget(self._product_filter)
         # 该行按钮（自左向右）：「检索」按检索方式+时间范围刷新统计并固定显示；「导出」弹出生产报表页面
         self._btn_search_stat = QPushButton("检索")
         self._btn_search_stat.setFixedHeight(28)
@@ -5901,8 +6679,21 @@ class ProductionView(_ReportExportMixin, QWidget):
             f"font-size: 9px; }}"
             f"QPushButton:hover {{ background-color: {COLORS['accent_blue']}; color: white; }}")
         self._btn_export_report.clicked.connect(self._open_production_report)
-        frow.addWidget(self._btn_search_stat)
-        frow.addWidget(self._btn_export_report)
+        # 两行 / 单行排版的控件顺序：前三个（时段 + 起止时间）一行，后三个（产品筛选 + 检索 + 导出）一行
+        self._stat_ctl_widgets = [
+            cb, d1, d2, self._product_filter,
+            self._btn_search_stat, self._btn_export_report]
+        # 字号基准（放大时不改配色，只把 font-size 上调 2px）
+        self._stat_ctl_font_targets = [
+            (cb, cb.styleSheet(), 9),
+            (d1, d1.styleSheet(), 9),
+            (d2, d2.styleSheet(), 9),
+            (self._product_filter._btn, self._product_filter._btn.styleSheet(), 10),
+            (self._btn_search_stat, self._btn_search_stat.styleSheet(), 9),
+            (self._btn_export_report, self._btn_export_report.styleSheet(), 9),
+        ]
+        self._stat_ctl_roomy = None
+        self._apply_stat_ctl_layout(not bool(getattr(self, "_log_card_visible", False)))
         lay.addLayout(frow)
 
         # 当前统计时段（默认当前运行），作为所有示例数据的数据源
@@ -5953,7 +6744,10 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._btn_pie.clicked.connect(lambda: self._set_chart_view("pie"))
         self._btn_detail.clicked.connect(lambda: self._set_chart_view("detail"))
 
-        self._inner_stack = QStackedWidget()
+        self._near7_mode = False
+        self._inner_stack = PageStack()
+        # 近7日翻页控件（默认隐藏，进入近7日时段才显示在饼图/详情按钮左侧）
+        self._near7_nav = Near7PageNav(self._inner_stack)
 
         # 饼图页：环形图 + 图例
         donut_page = QWidget()
@@ -5977,6 +6771,9 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 详情页：各相机不同剔除口的数量及比例
         self._reject_detail_view = RejectDetailView()
         self._inner_stack.addWidget(self._reject_detail_view)
+        # 近7日趋势页（批次 / 每天）：仅「近7日」时段入栈，三页可左右滑动切换
+        self._near7_batch_chart = YieldTrendChart("近7日每个批次良率")
+        self._near7_day_chart = YieldTrendChart("近7日每天良率")
 
         container_layout.addWidget(self._inner_stack, 1)
         self.chart_stack.addWidget(chart_container)
@@ -6025,6 +6822,14 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._tick_speed()
 
         # 统计图表区随面板高度撑满，充分利用纵向空间（消除表格上下留白）
+        # 2026-12-10 修订（V3.8.5.45）：近7日翻页控件置于图表区正上方（仅近7日可见），
+        # 标题栏宽度有限（实时重检率 + 饼图/详情按钮），故不放进标题栏。
+        _nav_row = QHBoxLayout()
+        _nav_row.setContentsMargins(0, 0, 0, 0)
+        _nav_row.setSpacing(6)
+        _nav_row.addWidget(self._near7_nav)
+        _nav_row.addStretch(1)
+        lay.addLayout(_nav_row)
         lay.addWidget(self.chart_stack, 1)
 
         # 统计时段切换联动
@@ -6073,6 +6878,52 @@ class ProductionView(_ReportExportMixin, QWidget):
 
         return lay
 
+    def _apply_stat_ctl_layout(self, roomy):
+        """统计时段筛选行排版：``roomy`` 为两行三列 + 字号放大，否则保持单行 6 个。
+
+        2026-12-10 需求：运行日志卡片收起（统计卡变高）时，「前三个一行、后三个一行」
+        并放大字号；运行日志展开时内部布局保持原样（单行 6 个、9px）。
+        幂等：状态未变化时直接返回，避免 resizeEvent 每次重排。
+        """
+        grid = getattr(self, "_stat_ctl_grid", None)
+        widgets = getattr(self, "_stat_ctl_widgets", None)
+        if grid is None or not widgets:
+            return
+        roomy = bool(roomy)
+        if getattr(self, "_stat_ctl_roomy", None) == roomy \
+                and grid.count() == len(widgets):
+            return
+        for w in widgets:
+            grid.removeWidget(w)
+        for c in range(6):
+            grid.setColumnStretch(c, 0)
+        for r in range(2):
+            grid.setRowStretch(r, 0)
+        grid.setHorizontalSpacing(8)
+        if roomy:
+            # 两行各 3 个：时段/开始/结束 一行，产品筛选/检索/导出 一行
+            grid.setVerticalSpacing(8)
+            for i, w in enumerate(widgets):
+                grid.addWidget(w, i // 3, i % 3)
+            for c in range(3):
+                grid.setColumnStretch(c, 1)
+        else:
+            # 单行 6 个（原布局）：日期输入框吸收剩余宽度
+            grid.setVerticalSpacing(6)
+            for i, w in enumerate(widgets):
+                grid.addWidget(w, 0, i)
+            grid.setColumnStretch(1, 1)
+            grid.setColumnStretch(2, 1)
+        for w, base, base_px in getattr(self, "_stat_ctl_font_targets", []):
+            qss = base
+            if roomy:
+                qss = re.sub(r"font-size:\s*(\d+)px",
+                             lambda m: f"font-size: {max(int(m.group(1)), base_px) + 2}px",
+                             base)
+            w.setStyleSheet(qss)
+            w.setFixedHeight(30 if roomy else 28)
+        self._stat_ctl_roomy = roomy
+
     # 统计方式切换：高亮当前按钮，并联动刷新环形图与图例
     def _style_mode_button(self, btn, active):
         if active:
@@ -6107,9 +6958,18 @@ class ProductionView(_ReportExportMixin, QWidget):
             # 缺陷项统计容器：饼图（聚合缺陷分布）+ 详情（逐相机检测项）
             self.defect_stats_view.set_view(mode)
         else:
-            self._inner_stack.setCurrentIndex(0 if mode == "pie" else 1)
-            if mode == "detail":
-                self._refresh_reject_detail()
+            if getattr(self, "_near7_mode", False):
+                # 检索结果三页由 ‹ › 翻页控件切换；「详情」保持原有统计展示
+                update_near7_nav(self)
+                if mode == "detail":
+                    idx = self._inner_stack.indexOf(self._reject_detail_view)
+                    if idx >= 0:
+                        self._inner_stack.setCurrentIndex(idx)
+                    self._refresh_reject_detail()
+            else:
+                self._inner_stack.setCurrentIndex(0 if mode == "pie" else 1)
+                if mode == "detail":
+                    self._refresh_reject_detail()
 
     def _set_stat_mode(self, mode):
         self.stat_mode = mode
@@ -6137,6 +6997,8 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._set_chart_view("pie")
         for name, btn in self.stat_mode_buttons.items():
             self._style_mode_button(btn, name == mode)
+        # 批次/每天良率翻页控件仅在「按剔除口统计 - 饼图」下显示
+        update_near7_nav(self)
 
     def set_speed_running(self, running):
         """由设备启动/停止同步速度刷新状态：
@@ -6320,6 +7182,7 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._search_return_mode = False
         self._refresh_search_btn()
         pd = PERIOD_DATA[period]
+        apply_near7_view(self, period)
         self._kpi_example = pd["kpi"]
         self._period_yield = pd["yield"]
         # 重建环形图数据集与示例快照
@@ -6461,52 +7324,27 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._refresh_simulate_btn()
 
     def _refresh_simulate_btn(self):
-        """按生产运行状态刷新「模拟生产」/「点动调试」按钮可用性：
-        运行中置灰不可点击，停止状态可点击。"""
+        """按生产运行 / 模拟生产状态刷新「模拟生产」按钮显隐与「点动调试」可用性。
+
+        2026-12-10 需求：设备停止时显示「模拟生产」，生产运行中（含模拟生产进行中）
+        隐藏；点动调试在设计运行态下仍置灰不可点击。
+        """
         playing = bool(getattr(self, "_playing", False))
+        simulating = bool(getattr(self, "_simulating", False))
+        idle = not playing and not simulating
         btn = getattr(self, "_btn_simulate", None)
-        if btn is None:
-            return
-        btn.setEnabled(not playing)
-        self._style_simulate_btn()
+        if btn is not None:
+            btn.setEnabled(idle)
+            btn.setVisible(idle and self._perm_allowed("simulate_production"))
+            self._style_simulate_btn()
         jog = getattr(self, "_btn_jog", None)
         if jog is not None:
-            jog.setEnabled(not playing)
+            jog.setEnabled(idle)
             self._style_jog_btn()
 
-    def _refresh_simulate_btn_label(self):
-        """按当前生产运行类型刷新「模拟生产」按钮文案：
-
-        - 未运行：          模拟生产（默认）
-        - 模拟生产运行中：  模拟生产中（批次完成后转「模拟生产结束」）
-        - 正常生产中：      正常生产中
-        - 模拟生产运行停止：模拟生产结束
-        """
-        btn = getattr(self, "_btn_simulate", None)
-        if btn is None:
-            return
-        if not self._playing:
-            btn.setText("模拟生产")
-            return
-        btn.setText("模拟生产中" if self._sim_run else "正常生产中")
-
-    def _cancel_sim_end_timer(self):
-        """取消尚未触发的模拟生产批次完成定时器。"""
-        t = getattr(self, "_sim_end_timer", None)
-        if t is not None:
-            try:
-                t.stop()
-            except Exception:
-                pass
-            self._sim_end_timer = None
-
-    def _on_sim_end_timeout(self):
-        """模拟生产批次完成：按钮文案由「模拟生产中」转「模拟生产结束」（仍保持运行）。"""
-        self._sim_end_timer = None
-        if self._playing and self._sim_run:
-            btn = getattr(self, "_btn_simulate", None)
-            if btn is not None:
-                btn.setText("模拟生产结束")
+    def is_simulating(self):
+        """是否正在模拟生产（供主窗口拦截「设备启动」）。"""
+        return bool(getattr(self, "_simulating", False))
 
     def _style_jog_btn(self):
         """「点动调试」按钮样式（与「模拟生产」同一视觉规格，9px 字号）。
@@ -6579,28 +7417,163 @@ class ProductionView(_ReportExportMixin, QWidget):
                 f"QPushButton:hover {{ background-color: {COLORS['accent_blue']}; "
                 f"color: white; }}")
 
-    def _on_simulate_clicked(self):
-        """点击「模拟生产」：打开模拟生产设置窗口（开关 + 各相机图片来源路径）。
+    # ------------------------------------------------------------------
+    # 模拟生产（2026-12-10 需求）：无需设置弹窗，直接读取 output/assets 中的照片，
+    # 6 路相机同时各把照片运行一遍后自动结束，统计信息按正常逻辑刷新。
+    # ------------------------------------------------------------------
+    def _sim_assets_dir(self):
+        """模拟生产照片目录：开发时项目根目录 output/assets；打包后 exe 同级 assets。"""
+        if getattr(sys, "frozen", False):
+            return os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                                SIM_ASSETS_SUBDIR)
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "output", SIM_ASSETS_SUBDIR)
 
-        生产运行中禁止进入（按钮已置灰，这里再兜底一次，避免快捷方式绕过）。
-        """
+    @staticmethod
+    def _sim_nat_key(path):
+        """文件名自然排序键：上表面 (2) 排在 上表面 (10) 之前。"""
+        out = []
+        for t in re.split(r"(\d+)", os.path.basename(path)):
+            out.append((1, int(t)) if t.isdigit() else (0, t.lower()))
+        return out
+
+    def _collect_sim_photos(self):
+        """递归收集照片并按相机（上表面/下表面/…）归组；无专属照片的相机用全部照片。"""
+        base = self._sim_assets_dir()
+        files = []
+        try:
+            for root, _dirs, names in os.walk(base):
+                for fn in names:
+                    if os.path.splitext(fn)[1].lower() in SIM_IMAGE_EXTS:
+                        files.append(os.path.join(root, fn))
+        except Exception:
+            files = []
+        files.sort(key=self._sim_nat_key)
+        mapping = {cam: [] for cam in PV_CAMERA_NAMES}
+        for fp in files:
+            name = os.path.basename(fp).lower()
+            for cam in PV_CAMERA_NAMES:
+                if cam.lower() in name:
+                    mapping[cam].append(fp)
+                    break
+        for cam in mapping:
+            if not mapping[cam]:
+                mapping[cam] = list(files)
+        return mapping
+
+    def _on_simulate_clicked(self):
+        """点击「模拟生产」：先判定照片目录是否有照片，有则 6 路相机各运行一遍后结束。"""
         if not self._perm_allowed("simulate_production"):
             return
         if bool(getattr(self, "_playing", False)):
             QMessageBox.information(
-                self, "提示", "设备处于「生产运行中」，请先停止生产再设置模拟生产")
+                self, "提示", "设备处于「生产运行中」，请先停止生产再进行模拟生产")
             return
-        from nav_dialogs import SimulateProductionDialog
-        prev = getattr(self, "_simulate_dlg", None)
-        if prev is not None:
-            try:
-                prev.close()
-            except Exception:
-                pass
-        dlg = SimulateProductionDialog(self)
-        dlg.setModal(False)
-        self._simulate_dlg = dlg
-        dlg.show()
+        if self._simulating:
+            return
+        mapping = self._collect_sim_photos()
+        if not any(mapping.values()):
+            QMessageBox.warning(
+                self, "无法模拟生产",
+                f"未在以下目录中找到照片：\n{self._sim_assets_dir()}\n\n"
+                "请先把相机照片放入该目录，再点击「模拟生产」。")
+            return
+        if not self._start_simulation(mapping):
+            QMessageBox.warning(
+                self, "无法模拟生产",
+                "照片加载失败，请检查照片文件是否可正常打开。")
+
+    def _start_simulation(self, mapping):
+        """把照片装载到 6 路相机并启动模拟节拍；每次开始都自动清零重计。"""
+        loaded = []
+        max_frames = 0
+        total_photos = 0
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            for i, cam in enumerate(self.cam_grid.cams):
+                if i >= len(PV_CAMERA_NAMES):
+                    break
+                files = mapping.get(PV_CAMERA_NAMES[i]) or []
+                if not files:
+                    continue
+                total_photos += len(files)
+                sw, sh = cam.width(), cam.height()
+                if sw <= 0 or sh <= 0:
+                    sw, sh = cam.screen.width(), cam.screen.height()
+                if sw <= 0 or sh <= 0:
+                    sw, sh = 400, 300
+                frames = []
+                for fp in files:
+                    frames.extend(_make_user_frames(fp, sw, sh, count=1))
+                if not frames:
+                    continue
+                cam.set_frames(frames)
+                cam.set_frame_index(0)
+                cam.set_playing(True)
+                loaded.append((cam, len(frames)))
+                max_frames = max(max_frames, len(frames))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not loaded or max_frames <= 0:
+            return False
+        # 模拟生产也是实时运行态：启动即退出「统计清零」空表态并恢复详情页刷新。
+        # 2026-12-11 需求：每次点击「模拟生产」都从零起步，上一轮模拟的示例数据
+        # 自动清零重计（不延续上一轮的结果）；「设备启动」仍保持停机续跑语义。
+        self._cleared = False
+        if getattr(self, "_clear_btn", None) is not None:
+            self._style_clear_button(self._clear_btn, False)
+        self._reset_live()
+        self._refresh_live_stats_ui()   # 立即把清零后的 KPI / 两张详情表刷新出来
+        self._sim_cams = loaded
+        self._simulating = True
+        self._sim_tick = 0
+        self._sim_ticks_total = max_frames
+        self._sim_last_total = total_photos
+        self._stop_idle_sim()
+        self._refresh_simulate_btn()
+        if self._sim_timer is None:
+            self._sim_timer = QTimer(self)
+            self._sim_timer.timeout.connect(self._on_sim_tick)
+        self._sim_timer.start(self._play_interval_ms())
+        self.log_operation(
+            getattr(self, "_op_user", "操作员"),
+            f"开始模拟生产（{len(loaded)} 路相机，共 {total_photos} 张照片）")
+        return True
+
+    def _on_sim_tick(self):
+        """模拟生产节拍：6 路相机同步推进照片，统计按正常逻辑累计刷新。"""
+        if not self._simulating:
+            return
+        self._sim_tick += 1
+        if self._sim_tick >= self._sim_ticks_total:
+            self._finish_simulation()
+            return
+        for cam, n in getattr(self, "_sim_cams", []):
+            cam.set_frame_index(min(self._sim_tick, max(0, n - 1)))
+        # 每张照片按 SIM_PHOTO_BATCH 件计入正常累计逻辑：KPI/环形图以及
+        # 「按剔除口 / 按缺陷项 → 详情」都有可见的示例数据（2026-12-10 需求）
+        self._accumulate_batch(SIM_PHOTO_BATCH)
+        self._tick_count = getattr(self, "_tick_count", 0) + 1
+        if self._tick_count % self._refresh_every == 0:
+            self._refresh_live_stats_ui()
+
+    def _finish_simulation(self):
+        """模拟生产结束：冻结最后一帧与统计，恢复按钮；数据停在此处不再刷新。"""
+        if not self._simulating:
+            return
+        self._simulating = False
+        if self._sim_timer is not None and self._sim_timer.isActive():
+            self._sim_timer.stop()
+        for cam, _n in getattr(self, "_sim_cams", []):
+            cam.set_playing(False)
+        self._sim_cams = []
+        # 结束即停：不再启动待机示例自动累计（否则结束后统计仍会每 700ms 增加/刷新）
+        self._stop_idle_sim()
+        self._refresh_live_stats_ui()
+        self._refresh_simulate_btn()
+        self.log_operation(
+            getattr(self, "_op_user", "操作员"),
+            f"模拟生产结束（{self._sim_last_total} 张照片，6 路相机各运行一遍）")
 
     def _style_glass_clean_btn(self, active):
         btn = self._btn_glass_clean
@@ -6639,24 +7612,21 @@ class ProductionView(_ReportExportMixin, QWidget):
         if self._playing:
             _pd("early-return: already playing")
             return
+        # 模拟生产进行中不允许启动生产（主窗口已提示，这里兜底防绕过）
+        if getattr(self, "_simulating", False):
+            return
+        # 2026-12-10 修复：启动生产即退出「统计清零」静态态。此前停止态点过「统计清零」
+        # （或高级设置「设备停止统计清零」自动清零）后，_cleared 一直为 True，
+        # 运行中 KPI/环形图照常累计，但「按剔除口 / 按缺陷项 → 详情」因 _cleared
+        # 判断一直返回空表，看起来像详情页没有示例数据。
+        _was_cleared = bool(getattr(self, "_cleared", False))
         self._playing = True
-        # 本次运行是否为「模拟生产」：启动瞬间读取模拟生产开关配置（用户已点保存）
-        try:
-            self._sim_run = bool(_simcfg.load_cfg().get("enabled", False))
-        except Exception:
-            self._sim_run = False
-        self._refresh_simulate_btn_label()   # 写入「模拟生产中」/「正常生产中」
-        # 模拟生产：演示批次在 SIM_END_MS 后视为完成，按钮转「模拟生产结束」
-        self._cancel_sim_end_timer()
-        if self._sim_run:
-            self._sim_end_timer = QTimer(self)
-            self._sim_end_timer.setSingleShot(True)
-            self._sim_end_timer.timeout.connect(self._on_sim_end_timeout)
-            self._sim_end_timer.start(SIM_END_MS)
+        self._cleared = False
+        if getattr(self, "_clear_btn", None) is not None:
+            self._style_clear_button(self._clear_btn, False)
+        self._refresh_simulate_btn()   # 运行中隐藏「模拟生产」、置灰「点动调试」
         self.set_speed_running(True)   # 进入生产运行态：速度开始波动刷新
         self._btn_glass_clean.setEnabled(False)   # 生产运行态下禁用「玻璃清洁」按钮
-        self._btn_simulate.setEnabled(False)    # 生产运行态下「模拟生产」置灰不可点击
-        self._style_simulate_btn()          # 同步置灰样式
         _pd("set playing=True -> load frames")
         # 进入运行态：停止待机示例累计，改由播放定时器驱动统计
         self._stop_idle_sim()
@@ -6680,7 +7650,7 @@ class ProductionView(_ReportExportMixin, QWidget):
             pass
         # 统计 / 配置初始化（尽力而为，失败不影响画布刷新）
         try:
-            if self._cleared:
+            if _was_cleared:
                 # 用户已主动清零：从零起步重新累计
                 self._reset_live()
             else:
@@ -6725,7 +7695,7 @@ class ProductionView(_ReportExportMixin, QWidget):
                         cam.set_frames([frame])
                         cam.set_frame_index(0)
                     else:
-                        name = CAMERA_NAMES[i]
+                        name = getattr(cam, "name", CAMERA_NAMES[i])
                         # 动态归集该路相机所有匹配样张（多张则轮番加载），无样张回退示例帧
                         frames = _load_camera_frames(name, sw, sh)
                         if frames is None:
@@ -6745,14 +7715,8 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._playing = False
         self.set_speed_running(False)  # 停止：速度随后逐渐衰减到 0
         self._last_accum_ts = None     # 停止后清掉时间戳：重新启动不带入停机时长
-        self._cancel_sim_end_timer()   # 取消未触发的批次完成定时器
-        # 停止文案：模拟生产运行停在「模拟生产结束」，正常生产恢复默认「模拟生产」
-        btn = getattr(self, "_btn_simulate", None)
-        if btn is not None:
-            btn.setText("模拟生产结束" if self._sim_run else "模拟生产")
         self._btn_glass_clean.setEnabled(True)   # 停止态恢复「玻璃清洁」按钮可用
-        self._btn_simulate.setEnabled(True)     # 停止态恢复「模拟生产」可点击
-        self._style_simulate_btn()
+        self._refresh_simulate_btn()            # 停止态显示「模拟生产」并恢复点动调试
         self._play_timer.stop()
         for cam in self.cam_grid.cams:
             cam.set_playing(False)
@@ -6888,8 +7852,8 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._live_cam_good = [0.0] * 8
             self._live_cam_bad = [0.0] * 8
             self._live_cam_rechk = [0.0] * 8
-            self._live_defects = {f"相机{i}": {d: 0 for d in _DEFECT_TYPES}
-                                  for i in range(1, 9)}
+            self._live_defects = {c: {d: 0 for d in _DEFECT_TYPES}
+                                  for c in VISIBLE_CAMERAS}
             self._live_yield = 0.0           # 实时良品率（%），来自实时累计
             self._live_rechk_rate = 0.0      # 实时重检率（%），来自实时累计
             # 实时良品率 / 重检率目标：在时段基准附近随机游走（带均值回归），
@@ -7026,7 +7990,7 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._valve_used = dict(getattr(self, "_valve_used_init", {}))
             self._bin_count = dict(getattr(self, "_bin_count_init", {}))
 
-    def _accumulate_batch(self):
+    def _accumulate_batch(self, n_override=None):
         """按当前时段良品率/重检率，模拟一批产品经过产线并累计到各计数器。
 
         每批产品按总数 N 拆分：良品数 ~ Binomial(N, 良率)、重检数 = N×重检率、
@@ -7034,6 +7998,9 @@ class ProductionView(_ReportExportMixin, QWidget):
         良品率约束在 95~97%、重检率约束在 0~1% 内做带均值回归的随机游走，
         使累计良率/重检率围绕基准可见地波动（而非恒为固定值）。缺陷项按权重
         分摊到 相机×缺陷 矩阵。
+
+        ``n_override``：非播放态下的本批件数（模拟生产每张照片按
+        ``SIM_PHOTO_BATCH`` 计入，保证详情页有可见的示例数据）；None 用默认待机批量。
         """
         # 实时良品率目标随机游走（约束在 95.5~96.5%，保证显示值在 95~97% 内波动）
         base_y = _PERIOD_PROFILE[self.period][1]
@@ -7065,21 +8032,29 @@ class ProductionView(_ReportExportMixin, QWidget):
             if n < 1:
                 return
         else:
-            # 待机示例：保持原「每节拍固定件数」的慢速累计（未启动时的演示节奏）
-            n = self._products_per_tick
+            # 待机示例：保持原「每节拍固定件数」的慢速累计（未启动时的演示节奏）；
+            # 模拟生产按 n_override 批量计入（每张照片 SIM_PHOTO_BATCH 件）。
+            n = self._products_per_tick if n_override is None else max(0, int(n_override))
+            if n <= 0:
+                return
         # 本批良品概率：以目标良率 p 抽样，并按「已累计良率 - 目标」做比例反馈修正。
         # 小样本下纯随机抽样会把显示良率推出 95~97%（例如开局 20 件恰好全良即 100%），
         # 加入反馈后累计良率会稳定贴在目标附近，且仍保持逐件随机、数值可见地小幅波动。
+        r = n * tgt_r / 100.0          # 重检数（占总数 tgt_r%），先扣除再抽良品
+        nr = max(0.0, float(n) - r)    # 本批可判良品的件数上限（良品不挤占重检件数）
         p = tgt_y / 100.0
         if self._live_total > 0:
             cur = self._live_good / self._live_total
             p = max(0.0, min(1.0, p + (tgt_y / 100.0 - cur) * _YIELD_FEEDBACK))
+        # 反馈修正后概率可能贴到 1.0：整批被判良品时不良=0，缺陷权重不再增长，
+        # 「按缺陷项统计 → 详情」会归零。约束在 90%~97% 内，保证不良恒有样本、
+        # 累计良品率仍稳定落在 95~97% 可见区间（2026-12-10 修复负不良与缺陷归零）。
+        p = max(0.90, min(0.97, p))
         g = 0.0
         for _ in range(n):
             if random.random() < p:
                 g += 1
-        r = n * tgt_r / 100.0          # 重检数（占总数 tgt_r%）
-        b = float(n) - g - r           # 不良 = 总数 - 良品 - 重检
+        b = max(0.0, nr - g)           # 不良 = 总数 - 良品 - 重检（恒为非负）
         # 料盒抽出超时未放回 → 按「高级设置 → 料盒抽出超时未放回的剔除逻辑」改判为「待定」：
         #   · 对应抽出料盒走待定（默认）：只把「抽出的那个料盒」应得的产品改判为待定；
         #   · 全部料盒走待定：本批全部产品改判为待定。
@@ -7107,14 +8082,14 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._fly_count = getattr(self, "_fly_count", 0.0) + n * _fly_rate
         # 每批产品按相机权重拆分到 8 路相机：各相机 总数=良品+不良+重检，
         # 与全局口径一致，KPI / 按相机统计 / 详情表 完全一致。
-        weights = [_CAM_WEIGHTS[f"相机{i}"] for i in range(1, 9)]
+        weights = [_CAM_WEIGHTS[c] for c in VISIBLE_CAMERAS]
         # 浮点拆分并浮点累计：避免每批整数取整（n=20 时每相机增量<1 被四舍五入抹零，
         # 导致各相机总数长期固化在 2/3 的二值偏差、缺陷累计恒为 0），保证各相机总数基本一致、
         # 缺陷随运行平滑累计（仅在展示时四舍五入），从而「按缺陷项统计」饼图/详情可见地刷新。
         cam_total = _distribute_f(n, weights)      # 各相机总数和=全局总数
         cam_bad = _distribute_f(b, weights)        # 各相机不良和=全局不良（b 为浮点，用浮点拆分）
         cam_rechk = _distribute_f(r, weights)      # 各相机重检和=全局重检
-        for i in range(8):
+        for i in range(len(VISIBLE_CAMERAS)):
             crechk = max(0.0, cam_rechk[i])
             cbad = max(0.0, cam_bad[i])
             cgood = max(0.0, cam_total[i] - cbad - crechk)
@@ -7124,7 +8099,7 @@ class ProductionView(_ReportExportMixin, QWidget):
         # 缺陷按「缺陷基准权重 × 相机权重」分摊到 相机×缺陷 矩阵（浮点累计，展示时四舍五入）
         sum_w = sum(weights) or 1
         sum_base = sum(_DEFECT_BASE.values()) or 1
-        for ci, cam in enumerate([f"相机{i}" for i in range(1, 9)]):
+        for ci, cam in enumerate(VISIBLE_CAMERAS):
             for d in _DEFECT_TYPES:
                 share = _DEFECT_BASE[d] / sum_base * weights[ci] / sum_w
                 self._live_defects[cam][d] += b * share
@@ -7227,8 +8202,7 @@ class ProductionView(_ReportExportMixin, QWidget):
         保证「按相机统计」「按剔除口统计」详情表 与 KPI 三处口径完全一致。
         """
         out = {}
-        for i in range(8):
-            cam = f"相机{i + 1}"
+        for i, cam in enumerate(VISIBLE_CAMERAS):
             good = int(round(self._live_cam_good[i]))
             bad = int(round(self._live_cam_bad[i]))
             rechk = int(round(self._live_cam_rechk[i]))
@@ -7243,23 +8217,34 @@ class ProductionView(_ReportExportMixin, QWidget):
             }
         return out
 
+    def _live_bad_display(self):
+        """实时不良品总数（显示口径）：总数 - 良品数 - 重检数，恒非负。
+
+        KPI「不良品数」、「按缺陷项统计」详情聚合与相机统计统一走这一口径，
+        避免各自对浮点计数器取整/相减，出现「缺陷合计比不良品总数多 1」的偏差。
+        """
+        total = int(self._live_total)
+        good = int(round(self._live_good))
+        rechk = int(round(self._live_rechk))
+        return max(0, total - good - rechk)
+
     def _build_live_defects(self):
         """由实时计数器组装「按缺陷项统计 / 相机缺陷」视图所需数据。
 
         按全局不良品总数一次性拆分给「相机×缺陷」矩阵，保证所有缺陷项整数之和
         严格等于 KPI 不良品总数；各相机内部再按缺陷项占比归一化显示比例。
         """
-        total_bad = int(round(self._live_bad))
+        total_bad = self._live_bad_display()
         weights = []
         keys = []
-        for cam in [f"相机{i}" for i in range(1, 9)]:
+        for cam in VISIBLE_CAMERAS:
             for d in _DEFECT_TYPES:
                 keys.append((cam, d))
-                weights.append(self._live_defects[cam][d])
+                weights.append(max(0.0, self._live_defects[cam][d]))
         dist = _distribute(total_bad, weights)
         out = {}
         idx = 0
-        for cam in [f"相机{i}" for i in range(1, 9)]:
+        for cam in VISIBLE_CAMERAS:
             cam_items = []
             cam_total = 0
             for d in _DEFECT_TYPES:
@@ -7288,8 +8273,8 @@ class ProductionView(_ReportExportMixin, QWidget):
         rechk = int(round(self._live_rechk))
         # 定量生产达成比例随实时良品数刷新（标题栏同「生产信息」一行显示）
         self._update_achieve()
-        # 不良 = 总数 - 良品 - 重检（由精确全局计数器推导，保证 良率+不良率+重检率=100%）
-        bad = total - good - rechk
+        # 不良 = 总数 - 良品 - 重检（与缺陷统计详情共用同一显示口径，恒非负）
+        bad = self._live_bad_display()
         yld = (good / total * 100) if total else 0.0
         bad_rate = (bad / total * 100) if total else 0.0
         rechk_rate = (rechk / total * 100) if total else 0.0

@@ -59,6 +59,10 @@ def _make_default_product() -> dict:
         "product_model": "0402",
         "product_spec": "Ver01",
         "description": _description_for("电容"),
+        "custom_capacitance_display": "",
+        "custom_capacitance_unit": "uF",
+        "custom_voltage_display": "",
+        "custom_material_display": "",
         "camera_configs": list(NewProductDialog.CAMERA_DEFAULTS),
     }
 
@@ -72,6 +76,10 @@ def _make_template_product(product_type: str, product_model: str) -> dict:
         "product_model": product_model,
         "product_spec": "Ver01",
         "description": _description_for(product_type) + "，母版，不可删除",
+        "custom_capacitance_display": "",
+        "custom_capacitance_unit": "uF",
+        "custom_voltage_display": "",
+        "custom_material_display": "",
         "camera_configs": list(NewProductDialog.CAMERA_DEFAULTS),
         "is_template": True,
     }
@@ -147,8 +155,9 @@ class ProductManagerDialog(QDialog):
 
         # 产品表格：使用真实表头（bg_panel 底、列宽按内容自适应，文字完整显示不被遮挡）
         # 页面内不显示标题行（需求：删除顶部「产品管理」四字）
-        headers = ["创建时间", "产品类型", "产品型号",
-                   "产品类型（自定义）", "产品型号（自定义）", "产品描述"]
+        headers = ["创建时间", "产品类型", "封装规格",
+                   "产品类型（自定义）", "封装规格（自定义）", "产品描述",
+                   "容值", "电压", "材料"]
         self.table = QTableWidget()
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
@@ -213,6 +222,9 @@ class ProductManagerDialog(QDialog):
             fl.addWidget(btn)
             if txt == "删除产品":
                 self._btn_delete = btn
+            elif txt == "切换产品":
+                # 新手引导需要按名称框选并触发「切换产品」（2026-12-10 需求）
+                self._btn_switch = btn
         root.addWidget(footer)
         # 选中行变化时：母版产品不可删除 → 禁用「删除产品」按钮
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
@@ -220,6 +232,13 @@ class ProductManagerDialog(QDialog):
     def _refresh_table(self):
         self.table.setRowCount(len(self.products))
         for r, p in enumerate(self.products):
+            # 数值与单位分开存储，表格展示合并后的值（兼容旧配方里的完整字符串）
+            cap = p.get("custom_capacitance_display", "")
+            cap_unit = p.get("custom_capacitance_unit", "uF") or "uF"
+            cap_show = f"{cap}{cap_unit}" if cap and not str(cap).strip().lower().endswith(
+                ("pf", "nf", "uf")) else cap
+            volt = p.get("custom_voltage_display", "")
+            volt_show = f"{volt}V" if volt and not str(volt).strip().upper().endswith("V") else volt
             items = [
                 p.get("created_at", ""),
                 p.get("product_type", ""),
@@ -227,6 +246,9 @@ class ProductManagerDialog(QDialog):
                 p.get("custom_type_display", ""),
                 p.get("custom_model_display", ""),
                 p.get("description", _description_for(p.get("product_type", ""))),
+                cap_show,
+                volt_show,
+                p.get("custom_material_display", ""),
             ]
             for c, val in enumerate(items):
                 item = QTableWidgetItem(str(val))
@@ -269,6 +291,10 @@ class ProductManagerDialog(QDialog):
                 "description": dlg.product_description or _description_for(dlg.product_type),
                 "custom_type_display": dlg.custom_type_display,
                 "custom_model_display": dlg.custom_model_display,
+                "custom_capacitance_display": dlg.custom_capacitance_display,
+                "custom_capacitance_unit": dlg.custom_capacitance_unit,
+                "custom_voltage_display": dlg.custom_voltage_display,
+                "custom_material_display": dlg.custom_material_display,
                 "product_length": dlg.product_length,
                 "product_length_lower_tol": dlg.product_length_lower_tol,
                 "product_length_upper_tol": dlg.product_length_upper_tol,
@@ -315,6 +341,10 @@ class ProductManagerDialog(QDialog):
             "description": src.get("description", _description_for(src["product_type"])),
             "custom_type_display": src.get("custom_type_display", ""),
             "custom_model_display": src.get("custom_model_display", ""),
+            "custom_capacitance_display": src.get("custom_capacitance_display", ""),
+            "custom_capacitance_unit": src.get("custom_capacitance_unit", "uF"),
+            "custom_voltage_display": src.get("custom_voltage_display", ""),
+            "custom_material_display": src.get("custom_material_display", ""),
             "product_length": src.get("product_length", ""),
             "product_length_lower_tol": src.get("product_length_lower_tol", "-0.05"),
             "product_length_upper_tol": src.get("product_length_upper_tol", "0.05"),
@@ -343,7 +373,7 @@ class ProductManagerDialog(QDialog):
             return
         product = self.products[row]
         if product.get("is_template", False):
-            QMessageBox.information(self, "提示", "母版产品不可删除。\n可通过「拷贝产品」复制母版后，再修改产品型号等内容。")
+            QMessageBox.information(self, "提示", "母版产品不可删除。\n可通过「拷贝产品」复制母版后，再修改封装规格等内容。")
             return
         reply = QMessageBox.question(
             self, "确认删除",

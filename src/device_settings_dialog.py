@@ -680,11 +680,11 @@ class TriggerSettingsDialog(QDialog):
         self.pv = mw.production
         self.setWindowTitle("触发设定")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        # 表格含 8 个相机列，需更宽的窗口容纳（不足时可横向/纵向滚动）
+        # 表格含 6 个相机列（相机7/相机8 隐藏），需更宽的窗口容纳（不足时可滚动）
         self.setMinimumSize(820, 560)
         self.resize(1120, 760)
         self.setStyleSheet(f"QDialog {{ background-color: {COLORS['bg_panel']}; }}")
-        self._cam_names = [f"相机{i}" for i in range(1, 9)]
+        self._cam_names = [f"相机{i}" for i in range(1, 7)]
         # 工作副本：编辑先写入 _work，点保存才提交到 dev_cfg
         cfg = self.pv.get_trigger_config()
         self._work = {}

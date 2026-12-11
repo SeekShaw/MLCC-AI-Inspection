@@ -10,6 +10,9 @@ from PyQt6.QtWidgets import QApplication
 from startup_splash import StartupSplash
 
 _qapp = QApplication(sys.argv)
+# 全局崩溃防护：Qt 槽里的未捕获异常会写盘提示，而不是让进程直接闪退
+import crash_guard
+crash_guard.install(_qapp)
 _splash = StartupSplash()
 _splash.show()
 _splash.set_status("正在打开…")

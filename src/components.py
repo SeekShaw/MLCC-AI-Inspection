@@ -1222,12 +1222,21 @@ class EditableValueLabel(QLabel):
 
 
 class EditableKpiGrid(QFrame):
-    """KPI 网格：数值支持双击编辑，列数可配置（默认 4 列 -> 2 行排布）。"""
+    """KPI 网格：数值支持双击编辑，列数可配置（默认 4 列 -> 2 行排布）。
+
+    2026-12-10：新增 ``set_roomy(True)`` 大卡片排版——「总数」占左列并跨两行，
+    右侧 3 列 × 2 行依次为 良品数/不良品数/重检数 与 良品率/不良率/重检率，
+    数值与标签字号同步放大（运行日志卡片收起、统计卡变高时使用）。
+    """
 
     def __init__(self, items, cols=4, parent=None):
         super().__init__(parent)
         self._cols = cols
         self._cells = []
+        self._cell_frames = []
+        self._roomy = False
+        self._val_px = 11
+        self._lab_px = 9
         self._apply_style()
         layout = QGridLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -1239,11 +1248,21 @@ class EditableKpiGrid(QFrame):
     def _apply_style(self):
         self.setStyleSheet(f"QFrame {{ background-color: {COLORS['bg_panel']}; border-radius: 6px; }}")
 
+    def _cell_qss(self):
+        return (f"QFrame {{ background-color: {COLORS['bg_card']}; border-radius: 4px; }}")
+
+    def _apply_cell_fonts(self):
+        for val, lab, color in self._cells:
+            val.setStyleSheet(
+                f"color: {color}; font-size: {self._val_px}px; font-weight: bold;")
+            lab.setStyleSheet(
+                f"color: {COLORS['text_secondary']}; font-size: {self._lab_px}px;")
+
     def _restyle(self):
         self._apply_style()
-        for val, lab, color in self._cells:
-            val.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold;")
-            lab.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9px;")
+        for cell in self._cell_frames:
+            cell.setStyleSheet(self._cell_qss())
+        self._apply_cell_fonts()
 
     def _build(self, items):
         while self.layout().count():
@@ -1252,21 +1271,72 @@ class EditableKpiGrid(QFrame):
             if w:
                 w.deleteLater()
         self._cells = []
+        self._cell_frames = []
         for i, (label, value, color) in enumerate(items):
             row, col = divmod(i, self._cols)
             cell = QFrame()
-            cell.setStyleSheet(f"QFrame {{ background-color: {COLORS['bg_card']}; border-radius: 4px; }}")
+            cell.setStyleSheet(self._cell_qss())
             v = QVBoxLayout(cell)
             v.setContentsMargins(3, 2, 3, 2)
             v.setSpacing(1)
             val = EditableValueLabel(value, color, label)
+            val.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lab = QLabel(label)
             lab.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9px;")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            v.addWidget(val)
+            v.addWidget(val, 1)
             v.addWidget(lab)
             self.layout().addWidget(cell, row, col)
             self._cells.append((val, lab, color))
+            self._cell_frames.append(cell)
+        self._roomy = False
+        self._val_px, self._lab_px = 11, 9
+        self._relayout()
+        self._apply_cell_fonts()
+
+    def _relayout(self):
+        """按当前模式重排格子（普通：单行 cols 列；大卡片：总数跨两行 + 3×2）。"""
+        lay = self.layout()
+        n = len(self._cell_frames)
+        for c in range(0, 8):
+            lay.setColumnStretch(c, 0)
+        for r in range(0, 4):
+            lay.setRowStretch(r, 0)
+        if self._roomy and n >= 4:
+            lay.setContentsMargins(8, 8, 8, 8)
+            lay.setHorizontalSpacing(8)
+            lay.setVerticalSpacing(8)
+            lay.addWidget(self._cell_frames[0], 0, 0, 2, 1)
+            for i in range(1, n):
+                idx = i - 1
+                lay.addWidget(self._cell_frames[i], idx // 3, 1 + idx % 3, 1, 1)
+            for c in range(0, 4):
+                lay.setColumnStretch(c, 1)
+            lay.setRowStretch(0, 1)
+            lay.setRowStretch(1, 1)
+        else:
+            lay.setContentsMargins(6, 6, 6, 6)
+            lay.setHorizontalSpacing(4)
+            lay.setVerticalSpacing(4)
+            for i, cell in enumerate(self._cell_frames):
+                row, col = divmod(i, self._cols)
+                lay.addWidget(cell, row, col)
+        for cell in self._cell_frames:
+            inner = cell.layout()
+            if inner is not None:
+                m = (10, 10, 10, 8) if self._roomy else (3, 2, 3, 2)
+                inner.setContentsMargins(*m)
+                inner.setSpacing(4 if self._roomy else 1)
+
+    def set_roomy(self, roomy):
+        """切换「大卡片」排版（统计卡变高时两行显示、字号放大）。"""
+        roomy = bool(roomy)
+        if roomy == getattr(self, "_roomy", False):
+            return
+        self._roomy = roomy
+        self._val_px, self._lab_px = (18, 12) if roomy else (11, 9)
+        self._relayout()
+        self._apply_cell_fonts()
 
     def set_values(self, items):
         """整体刷新 KPI 数值与颜色（用于统计清零 / 恢复示例）。
@@ -1277,7 +1347,7 @@ class EditableKpiGrid(QFrame):
         for (val, lab, color), (label, value, _color2) in zip(self._cells, items):
             if val.text() != value:
                 val.setText(value)
-            st = f"color: {color}; font-size: 11px; font-weight: bold;"
+            st = f"color: {color}; font-size: {self._val_px}px; font-weight: bold;"
             if val.styleSheet() != st:
                 val.setStyleSheet(st)
             if lab.text() != label:

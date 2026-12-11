@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QComboBox, QFrame, QStackedWidget, QSizePolicy, QLineEdit,
+    QComboBox, QFrame, QStackedWidget, QSizePolicy, QLineEdit, QWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QTabWidget,
 )
 from PyQt6.QtCore import Qt
@@ -353,13 +353,17 @@ class ProductSizeReferenceDialog(QDialog):
 class NewProductDialog(QDialog):
     PRODUCT_TYPES = ["电容", "电阻", "电感", "磁珠", "晶振", "LTCC", "LED"]
     PRODUCT_MODELS = ["01005", "0201", "0402", "0603", "0805", "1206"]
+    # 2026-12-11 需求：MLCC 自定义参数的单位/材料选项
+    CAPACITANCE_UNITS = ["pF", "nF", "uF"]
+    MATERIAL_OPTIONS = ["COG", "X8R", "X7R", "X7T", "X5R", "X6S", "Y5V", "Z5U"]
     SPECS = ["Ver01", "Ver02", "Ver03", "Ver04"]
     CAMERA_OPTIONS = ["上表面检测", "下表面检测", "前端面检测", "后端面检测",
                       "外侧面检测", "内侧面检测", "无"]
+    # 相机7/相机8 隐藏（2026-12-10 需求）：相机配置只保留前 6 路
     CAMERA_DEFAULTS = ["上表面检测", "下表面检测", "前端面检测", "后端面检测",
-                       "外侧面检测", "内侧面检测", "无", "无"]
+                       "外侧面检测", "内侧面检测"]
 
-    # 2026-11-17 需求：产品型号（产品规格）联动标称尺寸(mm)
+    # 2026-11-17 需求：封装规格（产品规格）联动标称尺寸(mm)
     # 按电容表（英制 0201=公制 0603）校正，取代上一轮口头示例值。
     # 用于旧配方/无匹配类型时的兜底映射。
     MODEL_NOMINAL_SIZES = {
@@ -475,6 +479,15 @@ class NewProductDialog(QDialog):
 
     STEP_TITLES = ["第一步：产品选择", "第二步：检测设置"]
 
+    @staticmethod
+    def _strip_value_unit(text, units, default_unit=""):
+        """从旧配方字符串里拆出「数值 + 单位」，兼容 V3.8.5.60 及更早的纯文本值。"""
+        s = (text or "").strip()
+        for unit in units:
+            if s.lower().endswith(unit.lower()):
+                return s[:-len(unit)].strip(), unit
+        return s, default_unit
+
     def __init__(self, parent=None, edit_product=None):
         super().__init__(parent)
         self._is_edit = edit_product is not None
@@ -494,6 +507,15 @@ class NewProductDialog(QDialog):
         self.product_description = edit_product.get("description", "") if self._is_edit else ""
         self.custom_type_display = edit_product.get("custom_type_display", "") if self._is_edit else ""
         self.custom_model_display = edit_product.get("custom_model_display", "") if self._is_edit else ""
+        # 2026-12-11 需求：MLCC（电容）产品的自定义参数，仅 MLCC 时显示输入行。
+        # 数值与单位分开保存，并把旧配方里的「10uF / 25V」拆开兼容。
+        ep_mlcc = edit_product if self._is_edit else {}
+        self.custom_capacitance_display, _old_unit = self._strip_value_unit(
+            ep_mlcc.get("custom_capacitance_display", ""), self.CAPACITANCE_UNITS, "uF")
+        self.custom_capacitance_unit = (ep_mlcc.get("custom_capacitance_unit") or _old_unit or "uF")
+        self.custom_voltage_display, _ = self._strip_value_unit(
+            ep_mlcc.get("custom_voltage_display", ""), ("V",), "V")
+        self.custom_material_display = ep_mlcc.get("custom_material_display", "")
 
         # 2026-11-17 需求：尺寸 = 标称值 + 下公差 + 上公差，规格下限/上限自动计算
         ep = edit_product or {}
@@ -502,8 +524,9 @@ class NewProductDialog(QDialog):
 
         self.camera_configs = list(edit_product.get("camera_configs", self.CAMERA_DEFAULTS)) if self._is_edit else list(self.CAMERA_DEFAULTS)
 
-        # 步骤切换时会重新填充内容，保留 combo 引用便于读取
+        # 步骤切换时会重新填充内容，保留 combo / 自定义输入框引用便于读取与联动
         self._product_combos = {}
+        self._custom_edits = {}
         self._camera_combos = []
 
         self._build_ui()
@@ -526,7 +549,7 @@ class NewProductDialog(QDialog):
     def lookup_nominal(cls, product_type, product_model):
         """按(产品类型, 规格)查 PRODUCT_SIZE_TABLE，返回 (L, W, T)。
 
-        产品型号下拉中的规格以英制为主（0201/0402…），故优先按英制列精确匹配；
+        封装规格下拉中的规格以英制为主（0201/0402…），故优先按英制列精确匹配；
         英制列为空（如电阻前两行、晶振多数行）时按公制列匹配；均未命中则回退
         电容口径的 MODEL_NOMINAL_SIZES。
         """
@@ -587,7 +610,7 @@ class NewProductDialog(QDialog):
         return text, text
 
     def _default_nominal(self, key):
-        """按当前产品类型 + 产品型号返回该维度的标称尺寸。"""
+        """按当前产品类型 + 封装规格返回该维度的标称尺寸。"""
         sizes = self.lookup_nominal(self.product_type, self.product_model)
         idx = [k for k, _ in self.DIMENSIONS].index(key)
         return sizes[idx] if idx < len(sizes) else ""
@@ -739,8 +762,33 @@ class NewProductDialog(QDialog):
         finally:
             self._syncing_from_bridge = False
 
+    def _is_mlcc_product(self):
+        """是否 MLCC 产品：产品类型选「电容」（管理表按 MLCC 展示），或自定义类型写了 MLCC。"""
+        t = (self.product_type or "").strip().upper()
+        custom = (self.custom_type_display or "").strip().upper()
+        return t == "电容" or "MLCC" in t or "MLCC" in custom
+
+    def _on_material_selected(self, value):
+        """材料下拉选中后回填自定义输入框；空选项保留用户原输入。"""
+        if not value:
+            return
+        le = self._custom_edits.get("custom_material_display")
+        if le is not None and le.text() != value:
+            le.setText(value)
+        self.custom_material_display = value
+
+    def _sync_mlcc_rows(self):
+        """按当前产品类型显示/隐藏 MLCC 的容值、电压、材料输入行。"""
+        visible = self._is_mlcc_product()
+        for row in getattr(self, "_mlcc_rows", []):
+            row.setVisible(visible)
+        if getattr(self, "_ui_ready", False):
+            content_h = max(self.stack.widget(0).sizeHint().height(),
+                            self.stack.widget(1).sizeHint().height())
+            self.setFixedHeight(content_h + 136)
+
     def _apply_model_sizes(self):
-        """产品型号/类型变更后：按「产品尺寸参考」刷新标称值与上下公差。
+        """封装规格/类型变更后：按「产品尺寸参考」刷新标称值与上下公差。
 
         2026-11-17 需求：第 3 步的标称值/公差/规格均默认按参考表加载，可再手工修改。
         """
@@ -835,23 +883,24 @@ class NewProductDialog(QDialog):
         page = QFrame()
         page.setStyleSheet("background-color: transparent;")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 16, 20, 8)
-        layout.setSpacing(16)
+        # 2026-12-11：压缩上下边距与行间距，降低整页高度（宽度保持 560 不变）
+        layout.setContentsMargins(20, 10, 20, 6)
+        layout.setSpacing(10)
 
-        # 2026-11-17 需求：行序调整为「产品类型 → 产品类型（自定义） → 产品型号 →
-        # 产品型号（自定义） → 产品描述 → 3.输入产品尺寸」——自定义行紧跟对应的选择行。
+        # 2026-11-17 需求：行序调整为「产品类型 → 产品类型（自定义） → 封装规格 →
+        # 封装规格（自定义） → 产品描述 → 3.输入产品尺寸」——自定义行紧跟对应的选择行。
 
         def _combo_row(lab, items, attr, default):
             """一行「标签 + 下拉选择」（标题行用橙色）。"""
             row = QHBoxLayout()
-            row.setSpacing(12)
+            row.setSpacing(8)
             label = QLabel(lab)
             label.setFixedWidth(150)
             label.setFont(_yahei(12))
             label.setStyleSheet(f"color: {COLORS['accent_orange']};")
             cb = QComboBox()
             cb.addItems(items)
-            cb.setFixedSize(250, 32)
+            cb.setFixedSize(250, 28)
             cb.setFont(_yahei(12))
             cb.setCurrentText(default)
             if attr in ("product_model", "product_type"):
@@ -868,16 +917,17 @@ class NewProductDialog(QDialog):
         def _custom_row(lab, attr, default):
             """一行「标签 + 自定义输入」（非必填，覆盖默认展示文案）。"""
             row = QHBoxLayout()
-            row.setSpacing(12)
+            row.setSpacing(8)
             label = QLabel(lab)
             label.setFixedWidth(150)
             label.setFont(_yahei(12))
             label.setStyleSheet(f"color: {COLORS['text_primary']};")
             le = QLineEdit(default)
-            le.setFixedSize(250, 32)
+            le.setFixedSize(250, 28)
             le.setFont(_yahei(12))
             le.setPlaceholderText("（可选）")
             le.textChanged.connect(lambda v, a=attr: setattr(self, a, v))
+            self._custom_edits[attr] = le
             row.addWidget(label)
             row.addWidget(le)
             row.addStretch()
@@ -889,22 +939,22 @@ class NewProductDialog(QDialog):
         # 第2行：产品类型（自定义）
         layout.addLayout(_custom_row("产品类型（自定义）", "custom_type_display",
                                       self.custom_type_display))
-        # 第3行：产品型号
-        layout.addLayout(_combo_row("2.产品型号：", self.PRODUCT_MODELS,
+        # 第3行：封装规格
+        layout.addLayout(_combo_row("2.封装规格：", self.PRODUCT_MODELS,
                                      "product_model", self.product_model))
-        # 第4行：产品型号（自定义）
-        layout.addLayout(_custom_row("产品型号（自定义）", "custom_model_display",
+        # 第4行：封装规格（自定义）
+        layout.addLayout(_custom_row("封装规格（自定义）", "custom_model_display",
                                       self.custom_model_display))
 
         # 第5行：产品描述（非必填，可自定义输入；有输入则显示，文字清晰可见）
         desc_row = QHBoxLayout()
-        desc_row.setSpacing(12)
+        desc_row.setSpacing(8)
         desc_label = QLabel("产品描述：")
         desc_label.setFixedWidth(150)
         desc_label.setFont(_yahei(12))
         desc_label.setStyleSheet(f"color: {COLORS['text_primary']};")
         self._desc_edit = QLineEdit(self.product_description)
-        self._desc_edit.setFixedSize(250, 32)
+        self._desc_edit.setFixedSize(250, 28)
         self._desc_edit.setFont(_yahei(12))
         self._desc_edit.setPlaceholderText("（可选）")
         self._desc_edit.textChanged.connect(
@@ -914,11 +964,82 @@ class NewProductDialog(QDialog):
         desc_row.addStretch()
         layout.addLayout(desc_row)
 
+        # 2026-12-11 需求：MLCC 自定义参数一行紧凑排布（容值+单位、电压+V、材料+下拉），
+        # 三个输入仍可手工填写；材料下拉选中后填入输入框。
+        mlcc_box = QWidget()
+        mlcc_grid = QGridLayout(mlcc_box)
+        mlcc_grid.setContentsMargins(0, 0, 0, 0)
+        mlcc_grid.setHorizontalSpacing(10)
+        mlcc_grid.setVerticalSpacing(3)
+        self._mlcc_rows = [mlcc_box]
+
+        def _mlcc_input(col, lab, attr):
+            _l = QLabel(lab)
+            _l.setFixedWidth(62)
+            _l.setFont(_yahei(12))
+            _l.setStyleSheet(f"color: {COLORS['text_primary']};")
+            _le = QLineEdit(getattr(self, attr, ""))
+            _le.setFixedSize(86, 28)
+            _le.setFont(_yahei(12))
+            _le.setPlaceholderText("（可选）")
+            _le.textChanged.connect(lambda v, a=attr: setattr(self, a, v))
+            self._custom_edits[attr] = _le
+            mlcc_grid.addWidget(_l, 0, col)
+            return _le
+
+        cap_edit = _mlcc_input(0, "容值：", "custom_capacitance_display")
+        self._cap_unit_combo = QComboBox()
+        self._cap_unit_combo.addItems(self.CAPACITANCE_UNITS)
+        self._cap_unit_combo.setFixedSize(58, 28)
+        self._cap_unit_combo.setFont(_yahei(12))
+        self._cap_unit_combo.setCurrentText(self.custom_capacitance_unit)
+        self._cap_unit_combo.currentTextChanged.connect(
+            lambda v: setattr(self, "custom_capacitance_unit", v))
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(4)
+        cap_row.addWidget(cap_edit)
+        cap_row.addWidget(self._cap_unit_combo)
+        cap_row.addStretch()
+        mlcc_grid.addLayout(cap_row, 1, 0)
+
+        volt_edit = _mlcc_input(1, "电压：", "custom_voltage_display")
+        volt_unit = QLabel("V")
+        volt_unit.setFont(_yahei(12))
+        volt_unit.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        volt_row = QHBoxLayout()
+        volt_row.setSpacing(4)
+        volt_row.addWidget(volt_edit)
+        volt_row.addWidget(volt_unit)
+        volt_row.addStretch()
+        mlcc_grid.addLayout(volt_row, 1, 1)
+
+        mat_edit = _mlcc_input(2, "材料：", "custom_material_display")
+        self._material_combo = QComboBox()
+        self._material_combo.addItem("")     # 空选项：不覆盖手工输入
+        self._material_combo.addItems(self.MATERIAL_OPTIONS)
+        self._material_combo.setFixedSize(70, 28)
+        self._material_combo.setFont(_yahei(12))
+        self._material_combo.currentTextChanged.connect(self._on_material_selected)
+        mat_row = QHBoxLayout()
+        mat_row.setSpacing(4)
+        mat_row.addWidget(mat_edit)
+        mat_row.addWidget(self._material_combo)
+        mat_row.addStretch()
+        mlcc_grid.addLayout(mat_row, 1, 2)
+        layout.addWidget(mlcc_box)
+
+        # 产品类型或自定义类型变化时同步显隐
+        self._product_combos["product_type"].currentTextChanged.connect(
+            lambda _v: self._sync_mlcc_rows())
+        self._custom_edits["custom_type_display"].textChanged.connect(
+            lambda _v: self._sync_mlcc_rows())
+        self._sync_mlcc_rows()
+
         # 第6行起：3.输入产品尺寸
         # 排列：标称值 / 下公差 / 上公差 / 规格下限 / 规格上限
         # 规格下限/上限由「标称值+公差」自动计算，仅显示不可输入。
         size_header = QHBoxLayout()
-        size_header.setSpacing(12)
+        size_header.setSpacing(8)
         size_title = QLabel("3.输入产品尺寸")
         size_title.setFont(_yahei(12, True))
         size_title.setStyleSheet(f"color: {COLORS['accent_orange']};")
@@ -935,7 +1056,7 @@ class NewProductDialog(QDialog):
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
         headers = ("", "标称值", "下公差", "上公差", "规格下限", "规格上限")
         for col, text in enumerate(headers):
             head = QLabel(text)
@@ -956,7 +1077,7 @@ class NewProductDialog(QDialog):
             grid.addWidget(name, r, 0)
 
             nominal = QLineEdit(getattr(self, base))
-            nominal.setFixedSize(72, 30)
+            nominal.setFixedSize(72, 28)
             nominal.setFont(_yahei(11))
             nominal.setAlignment(Qt.AlignmentFlag.AlignCenter)
             nominal.textChanged.connect(
@@ -966,7 +1087,7 @@ class NewProductDialog(QDialog):
 
             for col, field in ((2, "lower_tol"), (3, "upper_tol")):
                 tol = QLineEdit(getattr(self, f"{base}_{field}"))
-                tol.setFixedSize(72, 30)
+                tol.setFixedSize(72, 28)
                 tol.setFont(_yahei(11))
                 tol.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 tol.textChanged.connect(
@@ -976,7 +1097,7 @@ class NewProductDialog(QDialog):
 
             for col, field in ((4, "spec_lower"), (5, "spec_upper")):
                 spec = QLineEdit(getattr(self, f"{base}_{field}"))
-                spec.setFixedSize(72, 30)
+                spec.setFixedSize(72, 28)
                 spec.setFont(_yahei(11))
                 spec.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 spec.setReadOnly(True)
@@ -1000,7 +1121,7 @@ class NewProductDialog(QDialog):
         layout.setSpacing(10)
 
         self._camera_combos.clear()
-        for i in range(8):
+        for i in range(6):        # 相机7/相机8 隐藏
             row = QHBoxLayout()
             row.setSpacing(12)
             label = QLabel(f"相机{i + 1}：")

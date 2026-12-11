@@ -30,7 +30,7 @@ class DimensionBridge(QObject):
     def __init__(self):
         super().__init__()
         self._values = {}
-        self._context = ("", "")   # (产品类型, 产品型号)
+        self._context = ("", "")   # (产品类型, 封装规格)
         self._source = ""          # 最近一次发布来源
 
     # ---------- 发布 ----------
@@ -72,7 +72,7 @@ class DimensionBridge(QObject):
 
     @property
     def context(self):
-        """当前尺寸所属的 (产品类型, 产品型号)。"""
+        """当前尺寸所属的 (产品类型, 封装规格)。"""
         return self._context
 
     @property
