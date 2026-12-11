@@ -1831,12 +1831,16 @@ class MainWindow(QMainWindow):
                 w.release_shared_stats(stats_card, log_card)
         if is_debug:
             # 右栏卡片宽度与生产运行界面统计卡片一致（2026-12-10 需求）
+            # 先刷新生产界面布局，确保取到的是当前布局下的统计列宽度（避免沿用旧值）
+            prod._apply_default_layout()
             target.set_right_width(getattr(prod, "_stats_col_w", 0) or 0)
             target.adopt_shared_stats(stats_card, log_card)
             # 2026-12-11：运行日志显隐按界面分别管理——调试界面默认收起
             set_ctx = getattr(prod, "set_log_context", None)
             if callable(set_ctx):
                 set_ctx("debug")
+                # 日志收起后按「统计卡占满整列」重算高度，避免卡片内容被裁切
+                target.set_right_height()
                 self._sync_log_toggle_text()
         else:
             # 切回生产界面：先记录显隐（权限可能已隐藏日志卡），换父后再恢复

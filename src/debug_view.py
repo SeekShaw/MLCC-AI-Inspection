@@ -3370,6 +3370,10 @@ FACTORY_DETECT_ITEMS = (
 
 
 class DebugView(QWidget):
+    # 2026-12-11：共享「统计信息」卡片正文的实需宽度下限（饼图 + 缺陷图例 + KPI）。
+    # 右栏宽度不得小于该值，否则卡片内容（尤其缺陷图例的 13 行）会被裁切显示不全。
+    _RIGHT_CONTENT_MIN_W = 560
+
     def __init__(self, camera_name="下表面", parent=None, main_window=None):
         super().__init__(parent)
         self.camera_name = camera_name
@@ -4823,6 +4827,26 @@ class DebugView(QWidget):
         host = getattr(self, "_right_host", None)
         if host is not None and w > 0:
             host.setFixedWidth(w)
+
+    def _shared_card_content_min_w(self):
+        """右栏内共享卡片的正文实需宽度（统计卡内容最小宽），无卡片时返回 0。"""
+        host = getattr(self, "_right_host", None)
+        if host is None:
+            return 0
+        need = 0
+        for card in host.findChildren(QWidget):
+            body = getattr(card, "body", None)
+            if body is None:
+                continue
+            try:
+                lay = body.layout()
+                if lay is None:
+                    continue
+                # +12：卡片正文左右各有 6px 内边距（FloatPanel.MARGIN）
+                need = max(need, int(lay.minimumSize().width()) + 12)
+            except Exception:
+                continue
+        return max(need, self._RIGHT_CONTENT_MIN_W)
 
     def set_right_height(self, height=None):
         """固定共享统计卡 / 运行日志卡的高度，与生产界面完全一致（2026-12-10 需求）。

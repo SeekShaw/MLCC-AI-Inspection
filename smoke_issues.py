@@ -7847,6 +7847,24 @@ _prod_main.set_log_context("prod")
 app.processEvents()
 check(_prod_main._log_card_visible is True and not _prod_main.panels[4].isHidden(),
       "运行日志: 6 相机布局下切回生产界面恢复展开")
+# ④-2 调试界面：统计信息卡片初始状态完整显示（6 相机布局下日志收起后按满高计算）
+_mw.switch_page(0)
+app.processEvents()
+_mw.switch_page(_mw.cam_start)
+app.processEvents()
+_card_chk = _mw.production.panels[3]
+_body_chk = _card_chk.body
+_min_chk = _body_chk.layout().minimumSize()
+check(_mw.production.panels[4].isHidden(),
+      "调试界面: 进入调试页后运行日志收起（各界面状态独立）")
+check(_body_chk.height() >= _min_chk.height(),
+      f"调试界面: 统计信息卡片初始状态高度足够（正文高 {_body_chk.height()} / 实需 {_min_chk.height()}）")
+_dbg_h = _mw.debug_views[0].height()
+check(_card_chk.height() >= _dbg_h - 40,
+      f"调试界面: 运行日志收起后统计卡按满高显示"
+      f"（卡片 {_card_chk.height()} / 右栏高 {_dbg_h}）")
+_mw.switch_page(0)
+app.processEvents()
 # ⑤ 统计信息卡片：6 相机生产界面紧凑排版（给饼图/柏拉图留高度），调试界面保持两行大字号
 check(_prod_main._stat_ctl_roomy is False and _prod_main.kpi_grid._roomy is False,
       "统计信息: 6 相机生产界面用紧凑排版（筛选行/KPI 单行），给图表留出高度")
