@@ -447,6 +447,26 @@ class MainWindow(QMainWindow):
             "stop_algo_delay": 1000,
             "sequential_exec": "是",
         }
+        # 2026-12-11：界面结构类设置（料盒数量 / 第5料盒名称 / 主界面布局方式）
+        # 来自持久化的 ui_settings.json，重启后保持；与其它会话级选项分开存放。
+        try:
+            from ui_settings import load_ui_settings as _load_ui_settings
+            _ui_saved = _load_ui_settings()
+        except Exception:
+            _ui_saved = {}
+        self._adv_settings["bin_count"] = int(_ui_saved.get("bin_count", 4) or 4)
+        self._adv_settings["bin5_name"] = str(_ui_saved.get("bin5_name", "NG3") or "NG3")
+        self._adv_settings["main_cam_layout"] = str(
+            _ui_saved.get("main_cam_layout", "6相机") or "6相机")
+        # 料盒数量立即生效（alarm_config 就地改写 BIN_KEYS，各界面即时一致）
+        try:
+            from alarm_config import set_active_bin_keys as _set_active_bin_keys
+            _bin_keys = ["OK", "NG1", "NG2", "RST"]
+            if self._adv_settings["bin_count"] >= 5:
+                _bin_keys.append(self._adv_settings["bin5_name"])
+            _set_active_bin_keys(_bin_keys)
+        except Exception:
+            pass
         # 空闲计时：用于「密码输入确认时间周期」（超时后再次操作需重新输入密码）
         self._last_activity = time.time()
         _qapp = QApplication.instance()

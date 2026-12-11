@@ -111,7 +111,14 @@ class BoxMonitorDialog(QDialog):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
         self._bars = {}
-        for key, label in self._KEYS:
+        # 2026-12-11：料盒数量可设为 5（名称可自定义）→ 盒子监控按当前生效料盒键显示
+        try:
+            from alarm_config import BIN_KEYS as _active_bins
+            _keys = list(_active_bins)
+        except Exception:
+            _keys = ["OK", "NG1", "NG2", "RST"]
+        for key in _keys:
+            label = f"{key} 料盒"
             box = QGroupBox(label)
             box.setStyleSheet(_group_style())
             bl = QVBoxLayout(box)
@@ -1758,6 +1765,31 @@ class AdvancedSettingsDialog(QDialog):
             "main_display_mode")
         grid_sys.addWidget(self._label("主界面显示模式"), row, 0)
         grid_sys.addWidget(self._main_display_mode, row, 1)
+        row += 1
+        # 2026-12-11：料盒数量（4/5，第 5 个料盒名称可自定义）+ 主界面布局方式
+        # （6相机 / 8相机）。这两项会直接改变界面结构，改动后立即生效并持久化。
+        self._bin_count_combo = self._make_combo(["4", "5"], "4", "bin_count")
+        grid_sys.addWidget(self._label("料盒数量"), row, 0)
+        grid_sys.addWidget(self._bin_count_combo, row, 1)
+        row += 1
+        self._bin5_name_edit = QLineEdit(
+            str(self.app._adv_settings.get("bin5_name", "NG3") or "NG3"))
+        self._bin5_name_edit.setMinimumHeight(28)
+        self._bin5_name_edit.setStyleSheet(self._line_edit_style())
+        self._bin5_name_edit.editingFinished.connect(
+            lambda: self._on_run_value_changed("bin5_name",
+                                               self._bin5_name_edit.text().strip() or "NG3"))
+        grid_sys.addWidget(self._label("第5料盒名称"), row, 0)
+        grid_sys.addWidget(self._bin5_name_edit, row, 1)
+        row += 1
+        self._main_cam_layout = self._make_combo(
+            ["6相机", "8相机"], "6相机", "main_cam_layout")
+        grid_sys.addWidget(self._label("主界面布局方式"), row, 0)
+        grid_sys.addWidget(self._main_cam_layout, row, 1)
+        # 料盒数量为 4 时禁用「第5料盒名称」输入框
+        self._bin_count_combo.currentTextChanged.connect(
+            lambda _v: self._sync_bin5_enabled())
+        self._sync_bin5_enabled()
         sys_lay.addLayout(grid_sys)
 
         sys_lay.addStretch(1)
@@ -1929,6 +1961,20 @@ class AdvancedSettingsDialog(QDialog):
             f"color: {COLORS['text_primary']}; font-size: 13px; background-color: transparent;")
         return lbl
 
+    @staticmethod
+    def _line_edit_style():
+        return (f"QLineEdit {{ background-color: {COLORS['bg_card']}; "
+                f"color: {COLORS['text_primary']}; border: 1px solid {COLORS['border']}; "
+                f"border-radius: 4px; padding: 4px 8px; font-size: 12px; }}")
+
+    def _sync_bin5_enabled(self):
+        """料盒数量为 4 时禁用「第5料盒名称」输入框（5 个时才可自定义）。"""
+        cb = getattr(self, "_bin_count_combo", None)
+        ed = getattr(self, "_bin5_name_edit", None)
+        if cb is None or ed is None:
+            return
+        ed.setEnabled(str(cb.currentText()) == "5")
+
     def _section_label(self, text, small=False):
         lbl = QLabel(text)
         size = "11px" if small else "12px"
@@ -1988,8 +2034,38 @@ class AdvancedSettingsDialog(QDialog):
 
     def _on_run_value_changed(self, key, value):
         self.app._adv_settings[key] = value
+        # 2026-12-11：料盒数量 / 第5料盒名称 / 主界面布局方式 → 持久化并立即生效
+        if key in ("bin_count", "bin5_name", "main_cam_layout"):
+            self._persist_ui_settings()
+            self._apply_ui_settings()
         self.app.production.log_operation(
             self.app.current_user["name"], f"高级设置：{key} = {value}")
+
+    def _persist_ui_settings(self):
+        """把界面结构类设置写入 ui_settings.json（重启后保持）。"""
+        try:
+            from ui_settings import save_ui_settings
+            save_ui_settings({
+                "bin_count": int(self.app._adv_settings.get("bin_count", 4) or 4),
+                "bin5_name": str(self.app._adv_settings.get("bin5_name", "NG3") or "NG3"),
+                "main_cam_layout": str(
+                    self.app._adv_settings.get("main_cam_layout", "6相机") or "6相机"),
+            })
+        except Exception:
+            pass
+
+    def _apply_ui_settings(self):
+        """把料盒数量 / 布局方式应用到生产运行界面（立即生效）。"""
+        prod = getattr(self.app, "production", None)
+        apply_fn = getattr(prod, "apply_ui_settings", None)
+        if not callable(apply_fn):
+            return
+        try:
+            apply_fn(bin_count=self.app._adv_settings.get("bin_count", 4),
+                     bin5_name=self.app._adv_settings.get("bin5_name", "NG3"),
+                     layout_mode=self.app._adv_settings.get("main_cam_layout", "6相机"))
+        except Exception:
+            pass
 
     def _on_toggle(self, key, checked):
         self.app._adv_settings[key] = bool(checked)

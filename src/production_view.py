@@ -36,6 +36,7 @@ from camera_scope import (VISIBLE_CAMERAS, VISIBLE_CAMERA_COUNT,
                           visible_defect_data)
 from alarm_config import (
     BIN_KEYS, VALVE_KEYS, SQ_KEYS, sq_threshold,
+    set_active_bin_keys,
     bin_full_threshold, valve_life_threshold,
     alarm_duration_ms, alarm_delay_ms,
     feature_auto_clear, feature_mis_wrong, mis_wrong_plan, mis_wrong_threshold,
@@ -682,14 +683,13 @@ def compact_table_style():
 
 
 class CameraGrid(QWidget):
-    """相机网格：2 列 × 4 行（按 8 路布局计算格子尺寸），填充面板高度。
+    """相机网格：支持两种排布（2026-12-11 需求，主界面布局方式切换）。
 
-    - 相机总高占据整个面板（即整个窗口高度）
-    - 相机之间留间隙（GAP）
-    - 每个相机保持 4:3，即 画布宽 = 画布高 × 1.333
-    - 2026-12-10 需求（V3.8.5.45）：生产界面只传入 6 路相机，
-      因此第 4 行两个格子留白、不摆放任何画布（格子尺寸仍按 4 行计算，
-      已显示的相机大小与位置保持不变）。
+    - 「8相机」方式：2 列 × 4 行（按 8 路布局计算格子尺寸），相机总高占据整个面板；
+      生产界面只传入 6 路相机，因此第 4 行两个格子留白（2026-12-10 V3.8.5.45）。
+    - 「6相机」方式：1 行 × 6 路，相机条位于主界面顶部，格子尺寸由**宽度**决定
+      （画布宽 = (可用宽 - 间隙) / 6，画布高 = 宽 × 3/4），保持 4:3 不变形。
+    - 相机之间留间隙（GAP），每个相机保持 4:3。
     """
 
     COLS = 2
@@ -701,13 +701,38 @@ class CameraGrid(QWidget):
         self.cams = [CameraPreview(n) for n in names]
         for c in self.cams:
             c.setParent(self)
+        self._mode = "8相机"
         self.relayout()
+
+    def set_layout_mode(self, mode):
+        """切换排布方式：「6相机」（一行 6 路）/「8相机」（2 列 × 4 行）。"""
+        self._mode = "6相机" if str(mode).startswith("6") else "8相机"
+        self.relayout()
+
+    def layout_mode(self):
+        return self._mode
+
+    @classmethod
+    def strip_size(cls, width, count=6):
+        """6 相机方式：按宽度算出单格画布尺寸（宽 = (可用宽 - 间隙×(n-1)) / n）。"""
+        n = max(1, int(count))
+        cam_w = max(80, int((width - (n - 1) * cls.GAP) / n))
+        cam_h = max(60, int(cam_w * 3 / 4))
+        return cam_w, cam_h
 
     def relayout(self):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return
         gap = self.GAP
+        if self._mode == "6相机":
+            # 一行 6 路：宽度驱动，垂直居中
+            camW, camH = self.strip_size(w, len(self.cams) or 6)
+            offY = max(0, (h - camH) // 2)
+            for i, c in enumerate(self.cams):
+                c.set_canvas_size(camW, camH)
+                c.move(i * (camW + gap), offY)
+            return
         camH = int((h - (self.ROWS - 1) * gap) / self.ROWS)
         camW = int(camH * 4 / 3)
         totalW = self.COLS * camW + (self.COLS - 1) * gap
@@ -4135,14 +4160,15 @@ class ProductionView(_ReportExportMixin, QWidget):
             base = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(base, "panel_state.json")
 
-    def _load_log_card_visible(self):
-        """读取「运行日志」卡片显隐偏好：默认隐藏（2026-12-10 需求）。"""
+    def _load_log_card_visible(self, default_visible=False):
+        """读取「运行日志」卡片显隐偏好：默认隐藏（2026-12-10 需求）；
+        6 相机布局方式下默认展开（2026-12-11 需求）。"""
         try:
             with open(self._panel_state_path(), "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return bool(data.get("log_card_visible", False))
+            return bool(data.get("log_card_visible", default_visible))
         except Exception:
-            return False
+            return bool(default_visible)
 
     def _save_log_card_visible(self, visible):
         try:
@@ -4150,6 +4176,53 @@ class ProductionView(_ReportExportMixin, QWidget):
                 json.dump({"log_card_visible": bool(visible)}, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    def apply_ui_settings(self, bin_count=None, bin5_name=None, layout_mode=None):
+        """高级设置「系统参数」变更后立即生效：料盒数量 / 第 5 料盒名称 / 主界面布局方式。"""
+        if bin_count is not None:
+            try:
+                self._bin_count_setting = int(bin_count)
+            except Exception:
+                self._bin_count_setting = 4
+            if self._bin_count_setting not in (4, 5):
+                self._bin_count_setting = 4
+        if bin5_name is not None:
+            # 去掉空格：料盒键需与卡片名首段一致（否则计数对不上）
+            self._bin5_name = "".join(str(bin5_name).split()) or "NG3"
+        # 料盒键生效：alarm_config 就地改写 BIN_KEYS，各模块（报警设置 / 料盒监控）即时可见
+        keys = ["OK", "NG1", "NG2", "RST"]
+        if self._bin_count_setting >= 5:
+            keys.append(self._bin5_name)
+        set_active_bin_keys(keys)
+        BIN_RATE.setdefault(self._bin5_name, BIN_RATE.get("NG2", 1))
+        self._refresh_bin_cards()
+        if layout_mode is not None:
+            new_mode = "6相机" if str(layout_mode).startswith("6") else "8相机"
+            changed = new_mode != self._main_layout_mode
+            self._main_layout_mode = new_mode
+            if changed:
+                self.cam_grid.set_layout_mode(new_mode)
+                # 运行日志默认状态随布局方式：6 相机展开 / 8 相机收起
+                self.set_log_card_visible(new_mode == "6相机", persist=False)
+                self._apply_default_layout()
+
+    def _refresh_bin_cards(self):
+        """按当前料盒数量 / 名称刷新设备状态里的料盒卡（4 个或 5 个）。"""
+        extra_name = f"{self._bin5_name} 料盒"
+        card = getattr(self, "_bin5_card", None)
+        if card is not None:
+            card.setVisible(self._bin_count_setting >= 5)
+        lbl = getattr(self, "_bin5_name_label", None)
+        if lbl is not None:
+            lbl.setText(extra_name)
+        self._bin_taken.setdefault(self._bin5_name, False)
+        self._bin_full.setdefault(self._bin5_name, False)
+        # 状态字典里的旧名称同步改名（改名后仍能正确显示取出/满料状态）
+        for d in (getattr(self, "_bin_taken", {}), getattr(self, "_bin_full", {})):
+            for old in list(d.keys()):
+                if old != self._bin5_name and old.startswith(self._bin5_name[:2]) \
+                        and old not in ("OK", "NG1", "NG2", "RST"):
+                    d[self._bin5_name] = d.pop(old)
 
     def set_log_card_visible(self, visible, persist=True):
         """展开 / 隐藏「运行日志」卡片：隐藏时统计卡自动拉长占满右列。
@@ -4169,6 +4242,18 @@ class ProductionView(_ReportExportMixin, QWidget):
         self.user_manager = user_manager
         # 高级设置会话级取值（MainWindow._adv_settings 的同一引用，对话框修改即时可见）
         self._adv_settings = adv_settings if adv_settings is not None else {}
+        # 2026-12-11：主界面布局方式（6相机 / 8相机）与料盒数量（4 / 5）——
+        # 来自高级设置「系统参数」，已持久化到 ui_settings.json。
+        self._main_layout_mode = str(self._adv_settings.get("main_cam_layout", "6相机"))
+        if self._main_layout_mode not in ("6相机", "8相机"):
+            self._main_layout_mode = "6相机"
+        try:
+            self._bin_count_setting = int(self._adv_settings.get("bin_count", 4) or 4)
+        except Exception:
+            self._bin_count_setting = 4
+        if self._bin_count_setting not in (4, 5):
+            self._bin_count_setting = 4
+        self._bin5_name = "".join(str(self._adv_settings.get("bin5_name", "NG3") or "NG3").split()) or "NG3"
         self.setStyleSheet("background-color: transparent;")
         self._laid = False
         self.panels = []
@@ -4228,6 +4313,8 @@ class ProductionView(_ReportExportMixin, QWidget):
     # ------------------------------------------------------------------
     def _build_panels(self):
         self.cam_grid = CameraGrid(PV_CAMERA_NAMES)
+        # 主界面布局方式：6相机（一行 6 路）/ 8相机（2 列 × 4 行）
+        self.cam_grid.set_layout_mode(getattr(self, "_main_layout_mode", "6相机"))
         # 相机监控面板不显示标题栏（去掉「相机监控」四字及其占用区域），
         # 让相机画布按整体页面高度填充
         cam = FloatPanel("相机监控", self, min_w=460, min_h=640, show_header=False)
@@ -4342,8 +4429,9 @@ class ProductionView(_ReportExportMixin, QWidget):
         ])
 
         self.panels = [cam, info, status, stats, log]
-        # 「运行日志」默认隐藏（状态持久化）：隐藏时由 _apply_default_layout 让统计卡拉长
-        self._log_card_visible = self._load_log_card_visible()
+        # 「运行日志」显隐状态持久化：默认隐藏；6 相机布局方式下默认展开（2026-12-11）
+        self._log_card_visible = self._load_log_card_visible(
+            default_visible=(getattr(self, "_main_layout_mode", "6相机") == "6相机"))
         log.setVisible(self._log_card_visible)
         register_restyle(self._restyle)
 
@@ -4379,6 +4467,19 @@ class ProductionView(_ReportExportMixin, QWidget):
     def _apply_default_layout(self):
         W, H = self.width(), self.height()
         gap = 16   # 模块之间的可见间隙（设备信息/运行状态、统计/日志均保留，纵向清晰分隔）
+        # 2026-12-11：主界面布局方式——「6相机」为顶部一行 6 路相机 + 下方三栏；
+        # 「8相机」为原有布局（左侧相机整高 + 右侧两列信息区）。
+        if getattr(self, "_main_layout_mode", "6相机") == "6相机":
+            self._apply_layout_6cam(W, H, gap)
+            return
+        # 切回 8 相机布局：恢复运行日志卡的原始最小宽度（6 相机布局下曾按左栏收窄）
+        if len(self.panels) > 4 and self.panels[4].minimumWidth() != 360:
+            self.panels[4].setMinimumWidth(360)
+            self.panels[4].min_w = 360
+        # 相机面板恢复整高要求（6 相机布局下曾按相机条高度收窄）
+        if self.panels[0].minimumHeight() != 640:
+            self.panels[0].setMinimumHeight(640)
+            self.panels[0].min_h = 640
         # 相机面板整高，宽度由 2 列 4:3 相机 + 间隙决定
         rows, cols = CameraGrid.ROWS, CameraGrid.COLS
         cam_gap = CameraGrid.GAP
@@ -4463,6 +4564,85 @@ class ProductionView(_ReportExportMixin, QWidget):
         self.cam_grid.relayout()
         # 显式重排每个浮动面板的内部 body，确保内容区域随面板尺寸同步更新
         # （避免 setGeometry 后 body 仍停留在初始/min 尺寸的旧几何，导致内容被裁切或留白）
+        for p in self.panels:
+            if p.parent() is self and hasattr(p, "_layout_internal"):
+                p._layout_internal()
+
+    def _apply_layout_6cam(self, W, H, gap):
+        """6 相机布局：顶部一行 6 路相机，下方三栏（生产信息+运行日志 / 设备状态 / 统计信息）。
+
+        - 相机条：宽度驱动单格尺寸（保持 4:3），高度 = 画布高 + 上下边距；
+        - 左栏：生产信息（上）+ 运行日志（下）；日志隐藏时生产信息卡片高度自适应占满左栏；
+        - 中栏：设备状态（整高）；右栏：统计信息（整高）。
+        """
+        margin = FloatPanel.MARGIN
+        # —— 顶部相机条 ——
+        cam_w, cam_h = CameraGrid.strip_size(W - 2 * margin, len(self.cam_grid.cams) or 6)
+        strip_h = cam_h + 2 * margin
+        # 相机面板在 8 相机布局下要求整高（min_h=640），本布局改为贴合相机条高度
+        if self.panels[0].minimumHeight() != int(strip_h):
+            self.panels[0].setMinimumHeight(int(strip_h))
+            self.panels[0].min_h = int(strip_h)
+        self.panels[0].setGeometry(0, 0, W, strip_h)
+        y0 = strip_h + gap
+        rest_h = max(160, H - y0)
+
+        # —— 三栏宽度 ——
+        # 左栏：生产信息 + 运行日志；中栏：设备状态（按内容实需宽）；右栏：统计信息。
+        # 宽度不足时依次压缩：左栏 → 统计栏 → 设备状态栏，保证面板之间不重叠。
+        _st_min_w = max(getattr(self, "_status_min_w", 0),
+                        self.panels[2].minimumWidth() if len(self.panels) > 2 else 0)
+        avail = W - gap * 2
+        right_min = max(self.panels[3].minimumWidth(), 360)
+        left_w = max(self.panels[1].minimumWidth(), self.panels[4].minimumWidth(), 300)
+        mid_w = max(_st_min_w, 320)
+        right_w = right_min
+        # 先压左栏（最小 300，必要时同步收窄运行日志卡的最小宽度）
+        if left_w + mid_w + right_w > avail:
+            cut = min(left_w - 300, left_w + mid_w + right_w - avail)
+            left_w -= cut
+        # 再压统计栏（最小为其自身下限）
+        if left_w + mid_w + right_w > avail:
+            cut = min(right_w - right_min, left_w + mid_w + right_w - avail)
+            right_w -= cut
+        # 最后才压设备状态栏（内容实需宽优先，320 为极限）
+        if left_w + mid_w + right_w > avail:
+            mid_w = max(320, mid_w - (left_w + mid_w + right_w - avail))
+        # 余量给统计栏（相机调试界面右栏沿用同一宽度显示共享统计卡）
+        right_w = max(right_w, avail - left_w - mid_w)
+        # 左栏变窄时，运行日志卡的最小宽度同步收窄（否则会挤到中栏）
+        if left_w < self.panels[4].minimumWidth():
+            self.panels[4].setMinimumWidth(left_w)
+            self.panels[4].min_w = left_w
+        self._stats_col_w = right_w
+
+        # —— 左栏纵向：生产信息（上）+ 运行日志（下）——
+        log_visible = bool(getattr(self, "_log_card_visible", False))
+        _info_body_lay = self.panels[1].body.layout()
+        _info_content = _info_body_lay.sizeHint().height() if _info_body_lay else 0
+        if log_visible:
+            info_h = max(200, _info_content + 36)
+            log_h = max(0, rest_h - info_h - gap)
+        else:
+            # 日志隐藏：生产信息卡片高度自适应，占满整条左栏
+            info_h = rest_h
+            log_h = 0
+        self.panels[1].setGeometry(0, y0, left_w, info_h)
+        if self.panels[4].parent() is self:
+            self.panels[4].setGeometry(0, y0 + info_h + gap, left_w, log_h)
+        # —— 中栏：设备状态（整高）——
+        self.panels[2].setGeometry(left_w + gap, y0, mid_w, rest_h)
+        # —— 右栏：统计信息（整高）——
+        if self.panels[3].parent() is self:
+            self.panels[3].setGeometry(left_w + mid_w + gap * 2, y0, right_w, rest_h)
+        # 统计信息卡片在本布局下始终整高 → 沿用「卡片变高时两行大字号」排版
+        self._apply_stat_ctl_layout(True)
+        _kg = getattr(self, "kpi_grid", None)
+        if _kg is not None:
+            _kg.set_roomy(True)
+        self._stats_card_h = rest_h
+        self._log_card_h = log_h
+        self.cam_grid.relayout()
         for p in self.panels:
             if p.parent() is self and hasattr(p, "_layout_internal"):
                 p._layout_internal()
@@ -4819,6 +4999,10 @@ class ProductionView(_ReportExportMixin, QWidget):
         self._bin_taken = {k: False for k in BIN_KEYS}
         # 料盒满料状态：True=已满料（100%）应显示红底「满料，请取料」；取走/清零后解除
         self._bin_full = {k: False for k in BIN_KEYS}
+        # 第 5 个料盒（自定义名称）始终登记，料盒数量切到 5 时即刻可用
+        _extra_bin_key = str(getattr(self, "_bin5_name", "NG3") or "NG3").strip() or "NG3"
+        self._bin_taken.setdefault(_extra_bin_key, False)
+        self._bin_full.setdefault(_extra_bin_key, False)
 
         # 实时测量行（总气源/旋转盘转速/静电电压）+ 设备门 / 误踢漏踢 / 急停 / 视觉控制器：
         # 均不写百分比，运行期间示例值波动、越界则状态灯变红并报警。
@@ -4833,13 +5017,19 @@ class ProductionView(_ReportExportMixin, QWidget):
 
         _fm = QFontMetrics(QFont("Microsoft YaHei", 9))
 
-        # ---- ① 料盒 4 卡（横向排列，去掉原标题） ----
+        # ---- ① 料盒卡（横向排列，去掉原标题）----
+        # 2026-12-11：料盒数量可在高级设置里选 4 / 5，第 5 个料盒名称可自定义；
+        # 这里始终建 5 张卡，料盒数量为 4 时隐藏第 5 张（运行期切换无需重建面板）。
+        _bin5 = _extra_bin_key
         bin_items = [
             ("OK 料盒", "10000 件"),
             ("NG1 料盒", "280 件"),
             ("NG2 料盒", "120 件"),
             ("RST 料盒", "100 件"),
+            (f"{_bin5} 料盒", "150 件"),
         ]
+        self._bin_cards = {}          # 料盒名 -> 卡片外框
+        self._bin_name_labels = {}    # 料盒名 -> 名称 QLabel
         _bin_name_w = max(_fm.horizontalAdvance(n) for n, _ in bin_items) + 8
         for name, val in bin_items:
             num, unit = val.split(" ", 1)
@@ -4911,9 +5101,17 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._bin_pct_labels[name] = pct_box
             self._bin_state_labels[name] = state_lbl
             self._bin_time_labels[name] = time_lbl
+            self._bin_cards[name] = card
+            self._bin_name_labels[name] = nm
             bin_row.addWidget(card)
-            bin_row.setStretch(bin_row.count() - 1, 1)   # 4 卡等宽
+            bin_row.setStretch(bin_row.count() - 1, 1)   # 料盒卡等宽
             self._apply_status_style()
+        # 料盒数量：4 个时隐藏第 5 张卡（NG3），5 个时显示
+        _extra_name = bin_items[-1][0]
+        self._bin5_card = self._bin_cards.get(_extra_name)
+        self._bin5_name_label = self._bin_name_labels.get(_extra_name)
+        if self._bin5_card is not None:
+            self._bin5_card.setVisible(int(getattr(self, "_bin_count_setting", 4)) >= 5)
 
         # ---- ② 2 列网格状态行（行优先：左列、右列交替填入） ----
         # 2026-11-09 布局（共 16 项，最后一行右列为「NG料仓漏踢频率」）：
@@ -8172,7 +8370,16 @@ class ProductionView(_ReportExportMixin, QWidget):
         share = 0.0
         if n > 0:
             # 各料盒应得的产品占比（合计≈100%）
-            per = {"OK": g / n, "NG1": 0.7 * b / n, "NG2": 0.3 * b / n, "RST": r / n}
+            # 2026-12-11：料盒数量为 5 时，NG 份额在 NG1/NG2/第5料盒之间分摊
+            # （4 个料盒时维持 NG1 70% / NG2 30% 的原口径）
+            _ng_keys = [k for k in BIN_KEYS if str(k).startswith("NG")]
+            if len(_ng_keys) >= 3:
+                _ng_w = {k: w for k, w in zip(_ng_keys, (0.60, 0.25, 0.15))}
+            else:
+                _ng_w = {"NG1": 0.70, "NG2": 0.30}
+            per = {"OK": g / n, "RST": r / n}
+            for k in _ng_keys:
+                per[k] = _ng_w.get(k, 0.0) * b / n
             for k in bins:
                 share += per.get(k, 0.0)
         return max(0.0, min(float(n), n * share))

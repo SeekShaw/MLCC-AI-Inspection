@@ -4769,9 +4769,10 @@ check(all(_has_border(r["nm"].styleSheet()) for r in pv._status_grid_recs),
 check(all(_has_border(r["nm"].styleSheet()) for r in pv._light_recs),
       "设备状态: 第2页光源状态各行的名称标签小框已加回")
 _bin_cards = [r for r in pv._status_rows if r["name"].endswith("料盒")]
-check(len(_bin_cards) == 4
-      and all(_has_border(r["frame"].styleSheet()) for r in _bin_cards),
-      f"设备状态: 料盒 4 卡外围圆角框已加回 (共 {len(_bin_cards)} 卡)")
+_bin_visible = [r for r in _bin_cards if not r["frame"].isHidden()]
+check(len(_bin_visible) == 4 and len(_bin_cards) == 5
+      and all(_has_border(r["frame"].styleSheet()) for r in _bin_visible),
+      f"设备状态: 料盒 4 卡外围圆角框已加回（第5料盒隐藏，共建 {len(_bin_cards)} 卡）")
 # 料盒卡内名称 / 状态灯不再套第二层框（避免与整卡外框叠加成双线）
 check(all(not _has_border(r["nm"].styleSheet()) and not _has_border(r["dot"].styleSheet())
           for r in _bin_cards),
@@ -7279,12 +7280,21 @@ check(_PVCAM_N == 6 and list(_PVCAM) == list(_CAM8[:6]) and len(_CAM8) == 8,
 _cam6 = pv.cam_grid.cams
 check([c.name for c in _cam6] == list(_PVCAM) and all(c.isVisible() for c in _cam6),
       f"相机: 生产界面相机网格实际只有 6 路且都可见（实际 {[c.name for c in _cam6]}）")
-check(_cam6[4].y() > _cam6[2].y() and _cam6[5].y() == _cam6[4].y(),
-      "相机: 6 路画布按 2 列 × 3 行排列")
-check(_cam6[-1].y() + _cam6[-1].height() < pv.cam_grid.height() - 8,
-      "相机: 相机7/相机8 的格子留白、不被其它画布占用")
+check(_cam6[0].y() == _cam6[5].y() and _cam6[1].x() > _cam6[0].x(),
+      "相机: 6 相机布局方式下一行排开 6 路画布")
 check(not any(n in ("飞料监测", "ZiGAA") for n in _PVCAM),
       "相机: 飞料监测 / ZiGAA（第 7、8 路）不再出现在生产界面")
+# 切换到「8相机」布局方式：相机回到 2 列 × 4 行（末行留白），随后切回 6 相机
+pv.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
+check(pv.cam_grid.layout_mode() == "8相机"
+      and _cam6[4].y() > _cam6[2].y() and _cam6[5].y() == _cam6[4].y()
+      and _cam6[-1].y() + _cam6[-1].height() < pv.cam_grid.height() - 8,
+      "相机: 8 相机布局方式下画布按 2 列 × 4 行排列（末行留白）")
+pv.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
+check(pv.cam_grid.layout_mode() == "6相机" and _cam6[0].y() == _cam6[5].y(),
+      "相机: 切回 6 相机布局方式后恢复一行 6 路画布")
 
 _po4 = _PermOwner()
 _d4 = _DDD2(_po4, None)
@@ -7431,6 +7441,10 @@ if not _prev_win_visible:
     _mw.show()
     app.processEvents()
 # 运行日志卡默认收起（2026-12-10 需求）：本节校验「展开」状态下两界面同高
+# 2026-12-11：两界面卡片同高是 8 相机布局（统计卡与日志卡同列上下排布）的口径，
+# 本节临时切到 8 相机布局测量，结束后再切回默认的 6 相机布局。
+_mw.production.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
 _mw.production.set_log_card_visible(True, persist=False)
 app.processEvents()
 _tab_pages = [i for i, _d in enumerate(_mw.debug_views)
@@ -7610,6 +7624,15 @@ _pv9.set_log_card_visible(False, persist=False)
 app.processEvents()
 check(_pv9._stat_ctl_roomy is True and _kg9._roomy,
       "统计卡两行排版: 再次收起运行日志后恢复两行排版")
+# 2026-12-11：切回默认的 6 相机布局方式 → 运行日志恢复展开、相机一行 6 路
+_pv9.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
+check(_pv9._main_layout_mode == "6相机" and _pv9._log_card_visible
+      and not _pv9.panels[4].isHidden(),
+      "运行日志: 切回 6 相机布局方式后运行日志默认展开")
+check(_pv9.cam_grid.cams[0].y() == _pv9.cam_grid.cams[5].y()
+      and _pv9.cam_grid.cams[1].x() > _pv9.cam_grid.cams[0].x(),
+      "相机: 6 相机布局方式下相机一行排开 6 路")
 
 # 点击「模拟生产」直接开始（无设置弹窗）；期间点「设备启动」被拦截并提示
 _pv9._on_simulate_clicked()
@@ -7658,6 +7681,81 @@ check(_c9.top() > 40,
       f"缺陷项饼图页: 饼图+图例整块在卡片内垂直居中、不贴顶（饼图 top={_c9.top()}）")
 _dsc9.close()
 _dsc9.deleteLater()
+app.processEvents()
+
+# ============ 2026-12-11：料盒数量（4/5）+ 主界面布局方式（6相机/8相机）============
+import ui_settings as _uis
+_adlg_bin = __import__("nav_dialogs").AdvancedSettingsDialog(_AdvApp(_um))
+_sys_labels = [lb.text() for lb in _adlg_bin.findChildren(QLabel)]
+check("料盒数量" in _sys_labels and "第5料盒名称" in _sys_labels
+      and "主界面布局方式" in _sys_labels,
+      f"高级设置: 系统参数含「料盒数量/第5料盒名称/主界面布局方式」"
+      f"（实际 {[_l for _l in _sys_labels if '料盒' in _l or '布局' in _l]}）")
+check([_adlg_bin._bin_count_combo.itemText(i)
+       for i in range(_adlg_bin._bin_count_combo.count())] == ["4", "5"]
+      and [_adlg_bin._main_cam_layout.itemText(i)
+           for i in range(_adlg_bin._main_cam_layout.count())] == ["6相机", "8相机"],
+      "高级设置: 料盒数量下拉为 4/5，主界面布局方式下拉为 6相机/8相机")
+check(_adlg_bin._bin5_name_edit.isEnabled() is False,
+      "高级设置: 料盒数量为 4 时「第5料盒名称」输入框禁用")
+_adlg_bin._bin_count_combo.setCurrentText("5")
+app.processEvents()
+check(_adlg_bin._bin5_name_edit.isEnabled() is True,
+      "高级设置: 料盒数量切到 5 后「第5料盒名称」可自定义")
+# 料盒数量=5 → 设备状态显示 5 个料盒卡
+check(len([r for r in pv._status_rows
+           if r["name"].endswith("料盒") and not r["frame"].isHidden()]) == 5,
+      "设备状态: 料盒数量设为 5 后显示 5 个料盒卡")
+# 第 5 个料盒名称可自定义
+pv.apply_ui_settings(bin5_name="NG3")
+app.processEvents()
+_extra_label = getattr(pv, "_bin5_name_label", None)
+check(_extra_label is not None and _extra_label.text() == "NG3 料盒",
+      f"设备状态: 第5料盒名称可自定义（实际 {_extra_label.text() if _extra_label else None}）")
+# 料盒键生效：报警设置/盒子监控共用同一份 BIN_KEYS
+from alarm_config import BIN_KEYS as _BIN_KEYS_NOW
+check(_BIN_KEYS_NOW == ["OK", "NG1", "NG2", "RST", "NG3"],
+      f"料盒: 设为 5 个后全局料盒键生效（实际 {_BIN_KEYS_NOW}）")
+# 料盒数量=4 → 恢复 4 个料盒卡
+pv.apply_ui_settings(bin_count=4)
+app.processEvents()
+check(len([r for r in pv._status_rows
+           if r["name"].endswith("料盒") and not r["frame"].isHidden()]) == 4
+      and _BIN_KEYS_NOW == ["OK", "NG1", "NG2", "RST"],
+      "设备状态: 料盒数量改回 4 后恢复 4 个料盒卡")
+# 布局方式：6相机（一行6路+三栏） / 8相机（2列×4行+右侧两列）
+pv.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
+_cam8 = pv.cam_grid
+check(_cam8.layout_mode() == "8相机" and pv._main_layout_mode == "8相机",
+      "主界面布局: 可切换为 8 相机布局方式")
+pv.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
+_cam6 = pv.cam_grid
+check(_cam6.layout_mode() == "6相机"
+      and _cam6.cams[0].y() == _cam6.cams[5].y()
+      and pv.panels[0].height() < pv.height() // 2,
+      "主界面布局: 6 相机方式下相机在顶部一行、三栏信息区在下方")
+# 6 相机方式：运行日志默认展开；隐藏后生产信息卡片高度自适应
+check(pv._log_card_visible is True,
+      "主界面布局: 6 相机方式下运行日志默认展开")
+_info_h_before = pv.panels[1].height()
+pv.set_log_card_visible(False, persist=False)
+app.processEvents()
+check(pv.panels[1].height() > _info_h_before,
+      f"主界面布局: 6 相机方式下隐藏运行日志后生产信息卡片高度自适应"
+      f"（{_info_h_before} -> {pv.panels[1].height()}）")
+pv.set_log_card_visible(True, persist=False)
+app.processEvents()
+# 持久化：设置写入 ui_settings.json
+from ui_settings import save_ui_settings as _save_uis, load_ui_settings as _load_uis
+_save_uis({"bin_count": 5, "bin5_name": "NG3", "main_cam_layout": "8相机"})
+_loaded_uis = _load_uis()
+check(_loaded_uis["bin_count"] == 5 and _loaded_uis["bin5_name"] == "NG3"
+      and _loaded_uis["main_cam_layout"] == "8相机",
+      f"持久化: 料盒数量/料盒名称/布局方式写入 ui_settings.json（实际 {_loaded_uis}）")
+_save_uis({"bin_count": 4, "bin5_name": "NG3", "main_cam_layout": "6相机"})
+_adlg_bin.deleteLater()
 app.processEvents()
 
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============

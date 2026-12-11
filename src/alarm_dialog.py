@@ -202,14 +202,18 @@ class AlarmSettingsDialog(QDialog):
         grid.setHorizontalSpacing(28)
         grid.setVerticalSpacing(10)
         # 4 列：OK / NG1 / NG2 / RST（标签在第 0 行、数值框在第 1 行，一一对应）
-        col_of = {"OK": 0, "NG1": 1, "NG2": 2, "RST": 3}
-        for key in BIN_KEYS:
+        # 2026-12-11：料盒数量可设为 5（名称可自定义），此时改为每行 3 列、两行排布，
+        # 避免 5 列把弹窗撑得过宽。
+        _cols = 3 if len(BIN_KEYS) > 4 else 4
+        col_of = {k: i for i, k in enumerate(BIN_KEYS)}
+        for _i, key in enumerate(BIN_KEYS):
             c = col_of[key]
-            nm = QLabel(_BIN_LABELS[key])
+            _r = (_i // _cols) * 2
+            nm = QLabel(_BIN_LABELS.get(key, f"{key} 料盒"))
             nm.setFixedWidth(_LABEL_W)
             nm.setAlignment(Qt.AlignmentFlag.AlignCenter)
             nm.setStyleSheet(f"color: {COLORS['text_primary']}; font-size: 12px;")
-            grid.addWidget(nm, 0, c, alignment=Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(nm, _r, c, alignment=Qt.AlignmentFlag.AlignCenter)
             spin = QSpinBox()
             spin.setFixedWidth(_SPIN_W)
             spin.setRange(1, 9_999_999)
@@ -217,7 +221,7 @@ class AlarmSettingsDialog(QDialog):
             spin.setValue(bin_full_threshold(key))
             spin.setSuffix(" 件")
             spin.setStyleSheet(self._spin_style())
-            grid.addWidget(spin, 1, c, alignment=Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(spin, _r + 1, c, alignment=Qt.AlignmentFlag.AlignCenter)
             self._spins[("bin", key)] = spin
         bin_inner.addLayout(grid)
         outer_lay.addWidget(bin_box)

@@ -11,8 +11,20 @@ import os
 import sys
 
 # 料盒 / 电磁阀的分类键（与设备运行状态面板、调试界面一致：OK / NG1 / NG2 / RST）
+# 2026-12-11：料盒数量可在「高级设置 - 系统参数」里选 4 / 5，第 5 个料盒名称可自定义；
+# set_active_bin_keys() 就地改写 BIN_KEYS，所有 `from alarm_config import BIN_KEYS`
+# 的模块（生产界面 / 报警设置 / 料盒监控）拿到的是同一个列表对象，改动即时生效。
 BIN_KEYS = ["OK", "NG1", "NG2", "RST"]
 VALVE_KEYS = ["OK", "NG1", "NG2", "RST"]
+
+
+def set_active_bin_keys(keys):
+    """设置当前启用的料盒键（就地修改 BIN_KEYS，所有引用同一列表的模块即时生效）。"""
+    valid = [str(k).strip() for k in (keys or []) if str(k).strip()]
+    if not valid:
+        return list(BIN_KEYS)
+    BIN_KEYS[:] = valid
+    return list(BIN_KEYS)
 
 # 速度 / 良率报警阈值的分类键（单位说明见 SQ_UNITS）
 # - turntable_*：转盘速度，单位 RPM
@@ -249,8 +261,8 @@ def save_alarm_config():
 
 
 def bin_full_threshold(key):
-    """料盒满料停机阈值（件）。"""
-    return ALARM["bin_full"].get(key, DEFAULT_ALARM["bin_full"][key])
+    """料盒满料停机阈值（件）。新增的自定义料盒键沿用默认阈值。"""
+    return ALARM["bin_full"].get(key, DEFAULT_ALARM["bin_full"].get(key, 50000))
 
 
 def valve_life_threshold(key):
