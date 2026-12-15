@@ -1281,8 +1281,13 @@ class DefectStatsContainer(QWidget):
         # 图表高度 200→230，柱体高度不被压缩（详情页整体在滚动区内，可下拉查看）。
         self._pareto.setFixedHeight(230)
         _dc_lay.addWidget(self._pareto)
+        # 2026-12-11：柏拉图与表格整体顶对齐（卡片变高时不居中留白）
+        _dc_lay.setAlignment(self._pareto, Qt.AlignmentFlag.AlignTop)
         self._detail_table = DefectSPCStatTable()
         _dc_lay.addWidget(self._detail_table)
+        _dc_lay.setAlignment(self._detail_table, Qt.AlignmentFlag.AlignTop)
+        # 末尾加弹性占位：卡片变高时空隙全部落在下方，柏拉图与表格紧贴顶部成组显示
+        _dc_lay.addStretch(1)
         _detail_scroll.setWidget(_detail_content)
         detail_lay.addWidget(_detail_scroll, 1)
 
@@ -1991,6 +1996,11 @@ class RejectDetailView(QWidget):
         _rej_lay.setContentsMargins(0, 0, 0, 0)
         _rej_lay.setSpacing(6)
         _rej_lay.addWidget(self.table)
+        # 2026-12-11：表格**顶对齐**——卡片变高时表格紧贴上方标题区，
+        # 不再竖直居中导致表格上方留出大片空白（初始状态与展开/收起后一致）
+        _rej_lay.setAlignment(self.table, Qt.AlignmentFlag.AlignTop)
+        # 末尾弹性占位：多余高度全部落在表格下方
+        _rej_lay.addStretch(1)
         _rej_scroll.setWidget(_rej_content)
         lay.addWidget(_rej_scroll, 1)
         self.setStyleSheet(f"background-color: {COLORS['bg_card']};")
@@ -4527,6 +4537,20 @@ class ProductionView(_ReportExportMixin, QWidget):
             self._apply_default_layout()
             self._laid = True
 
+    def _log_card_original_min_w(self):
+        """运行日志卡的原始最小宽度（首次布局前记录，避免窄窗口临时收窄后无法恢复）。
+
+        2026-12-11：软件启动时生产界面可能先以很小的尺寸做一次布局，6 相机布局
+        会临时把日志卡最小宽度压到 300；窗口放大后若仍按被压过的值计算左栏宽度，
+        生产信息/运行日志两卡就会一直偏窄、内容显示不全（切 8 相机再切回才恢复）。
+        这里保留原始值，布局时从该值重新推导，空间够时自动恢复。
+        """
+        v = getattr(self, "_log_min_w_orig", None)
+        if v is None:
+            v = self.panels[4].minimumWidth() if len(self.panels) > 4 else 360
+            self._log_min_w_orig = v
+        return v
+
     def _apply_default_layout(self):
         W, H = self.width(), self.height()
         gap = 16   # 模块之间的可见间隙（设备信息/运行状态、统计/日志均保留，纵向清晰分隔）
@@ -4535,10 +4559,11 @@ class ProductionView(_ReportExportMixin, QWidget):
         if getattr(self, "_main_layout_mode", "6相机") == "6相机":
             self._apply_layout_6cam(W, H, gap)
             return
-        # 切回 8 相机布局：恢复运行日志卡的原始最小宽度（6 相机布局下曾按左栏收窄）
-        if len(self.panels) > 4 and self.panels[4].minimumWidth() != 360:
-            self.panels[4].setMinimumWidth(360)
-            self.panels[4].min_w = 360
+        # 切回 8 相机布局：恢复运行日志卡的原始最小宽度（6 相机布局下曾临时收窄）
+        _log_orig_w = self._log_card_original_min_w()
+        if len(self.panels) > 4 and self.panels[4].minimumWidth() != _log_orig_w:
+            self.panels[4].setMinimumWidth(_log_orig_w)
+            self.panels[4].min_w = _log_orig_w
         # 相机面板恢复整高要求（6 相机布局下曾按相机条高度收窄）
         if self.panels[0].minimumHeight() != 640:
             self.panels[0].setMinimumHeight(640)
@@ -4630,6 +4655,32 @@ class ProductionView(_ReportExportMixin, QWidget):
         for p in self.panels:
             if p.parent() is self and hasattr(p, "_layout_internal"):
                 p._layout_internal()
+        self._relayout_stats_content_once()
+
+    def _relayout_stats_content_once(self):
+        """首帧排布后重排一次统计卡内部内容（详情表 / 图表）。
+
+        2026-12-11：初始布局时统计数据尚未填充完成，表格行高会随后变化，
+        若不重排，卡片内会出现大片空白（与「展开/收起运行日志」后的效果不一致）。
+        只在首次布局后执行一次，避免每次 resize 都重建表格（丢失排序/滚动状态）。
+        """
+        if getattr(self, "_stats_content_relayout_done", False):
+            return
+        self._stats_content_relayout_done = True
+        try:
+            self._set_chart_view(getattr(self, "_chart_view_mode", "detail"))
+        except Exception:
+            pass
+        try:
+            self._refresh_reject_detail()
+        except Exception:
+            pass
+        _cs = getattr(self, "chart_stack", None)
+        if _cs is not None:
+            _cs.updateGeometry()
+            _page = _cs.currentWidget()
+            if _page is not None:
+                _page.updateGeometry()
 
     def _apply_layout_6cam(self, W, H, gap):
         """6 相机布局：顶部一行 6 路相机，下方三栏（生产信息+运行日志 / 设备状态 / 统计信息）。
@@ -4657,7 +4708,10 @@ class ProductionView(_ReportExportMixin, QWidget):
                         self.panels[2].minimumWidth() if len(self.panels) > 2 else 0)
         avail = W - gap * 2
         right_min = max(self.panels[3].minimumWidth(), 360)
-        left_w = max(self.panels[1].minimumWidth(), self.panels[4].minimumWidth(), 300)
+        # 左栏宽度按日志卡的**原始**最小宽度推导（而非被窄窗口临时收窄后的值），
+        # 这样窗口放大后能自动恢复到正确宽度；空间不足时再临时收窄日志卡避免重叠。
+        _log_orig_w = self._log_card_original_min_w()
+        left_w = max(self.panels[1].minimumWidth(), _log_orig_w, 300)
         mid_w = max(_st_min_w, 320)
         right_w = right_min
         # 先压左栏（最小 300，必要时同步收窄运行日志卡的最小宽度）
@@ -4673,10 +4727,11 @@ class ProductionView(_ReportExportMixin, QWidget):
             mid_w = max(320, mid_w - (left_w + mid_w + right_w - avail))
         # 余量给统计栏（相机调试界面右栏沿用同一宽度显示共享统计卡）
         right_w = max(right_w, avail - left_w - mid_w)
-        # 左栏变窄时，运行日志卡的最小宽度同步收窄（否则会挤到中栏）
-        if left_w < self.panels[4].minimumWidth():
-            self.panels[4].setMinimumWidth(left_w)
-            self.panels[4].min_w = left_w
+        # 空间不足时才临时收窄日志卡（否则会挤到中栏）；空间恢复后按原值还原
+        _log_w = min(_log_orig_w, left_w)
+        if self.panels[4].minimumWidth() != _log_w:
+            self.panels[4].setMinimumWidth(_log_w)
+            self.panels[4].min_w = _log_w
         self._stats_col_w = right_w
 
         # —— 左栏纵向：生产信息（上）+ 运行日志（下）——
@@ -4711,6 +4766,7 @@ class ProductionView(_ReportExportMixin, QWidget):
         for p in self.panels:
             if p.parent() is self and hasattr(p, "_layout_internal"):
                 p._layout_internal()
+        self._relayout_stats_content_once()
 
     def resizeEvent(self, event):
         """窗口尺寸变化（如最大化/全屏）时，五大模块重新铺满可用区域，避免底部面板被裁切或留白。"""

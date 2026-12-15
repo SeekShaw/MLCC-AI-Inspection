@@ -7012,9 +7012,11 @@ check("p.rotate(-_lbl_deg)" in _src_pareto
       and "lbl = name if len(name) <= 5" not in _src_pareto,
       "缺陷柏拉图: X 轴缺陷名斜置绘制且完整显示（不再截断为 5 个字）")
 _rdv3 = pv._reject_detail_view
-check(_rdv3.table.parentWidget() is not None
-      and _rdv3.table.parentWidget().layout().count() == 1,
-      "剔除口详情: 内容区只有相机统计表（无柏拉图）")
+_rdv3_lay = _rdv3.table.parentWidget().layout() if _rdv3.table.parentWidget() is not None else None
+_rdv3_items = ([_rdv3_lay.itemAt(i).widget() for i in range(_rdv3_lay.count())
+                if _rdv3_lay.itemAt(i).widget() is not None] if _rdv3_lay else [])
+check(_rdv3_items == [_rdv3.table],
+      f"剔除口详情: 内容区只有相机统计表（无柏拉图，实际控件 {len(_rdv3_items)} 个）")
 check(_rdv3.table.height() >= max(1, _rdv3.table.rowCount()) * 20,
       "剔除口详情: 表格按行数撑高")
 
@@ -7865,6 +7867,32 @@ check(_card_chk.height() >= _dbg_h - 40,
       f"（卡片 {_card_chk.height()} / 右栏高 {_dbg_h}）")
 _mw.switch_page(0)
 app.processEvents()
+# ⑤-2 统计信息卡详情内容顶对齐：初始状态即与「展开/收起运行日志」后一致
+_prod_top = _mw.production
+_prod_top.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
+_prod_top._set_stat_mode("按剔除口统计")
+app.processEvents()
+_prod_top._set_chart_view("detail")
+app.processEvents()
+_tbl_y0 = _prod_top._inner_stack.currentWidget().table.y()
+check(_tbl_y0 <= 8,
+      f"统计信息: 剔除口详情表顶对齐、不浮在卡片中部（table y={_tbl_y0}）")
+_prod_top.set_log_card_visible(True, persist=False)
+app.processEvents()
+_prod_top.set_log_card_visible(False, persist=False)
+app.processEvents()
+_tbl_y1 = _prod_top._inner_stack.currentWidget().table.y()
+check(_tbl_y0 == _tbl_y1,
+      f"统计信息: 初始状态与展开/收起运行日志后的排布一致（{_tbl_y0} vs {_tbl_y1}）")
+_prod_top._set_stat_mode("按缺陷项统计")
+app.processEvents()
+_prod_top._set_chart_view("detail")
+app.processEvents()
+check(_prod_top.defect_stats_view._pareto.y() <= 8,
+      f"统计信息: 缺陷详情页柏拉图顶对齐（y={_prod_top.defect_stats_view._pareto.y()}）")
+_prod_top.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
 # ⑤ 统计信息卡片：6 相机生产界面紧凑排版（给饼图/柏拉图留高度），调试界面保持两行大字号
 check(_prod_main._stat_ctl_roomy is False and _prod_main.kpi_grid._roomy is False,
       "统计信息: 6 相机生产界面用紧凑排版（筛选行/KPI 单行），给图表留出高度")
@@ -7873,6 +7901,27 @@ app.processEvents()
 check(_prod_main._stat_ctl_roomy is True and _prod_main.kpi_grid._roomy is True,
       "统计信息: 调试界面保持两行大字号排版（不变）")
 _prod_main.set_log_context("prod")
+app.processEvents()
+
+# ============ 2026-12-11：默认6相机布局启动后左栏宽度不因小尺寸首帧而偏窄 ============
+_pv_w = ProductionView(user_manager=None)
+_pv_w.resize(700, 700)          # 模拟启动时的小尺寸首帧（会临时收窄日志卡最小宽度）
+_pv_w.show()
+app.processEvents()
+_pv_w.resize(1920, 1080)        # 窗口放大后左栏应自动恢复
+app.processEvents()
+_w_start = (_pv_w.panels[1].width(), _pv_w.panels[4].width())
+check(_w_start == (360, 360),
+      f"主界面布局: 默认6相机布局启动后左栏宽度恢复正常（实际 {_w_start}）")
+_pv_w.apply_ui_settings(layout_mode="8相机")
+app.processEvents()
+_pv_w.apply_ui_settings(layout_mode="6相机")
+app.processEvents()
+_w_switch = (_pv_w.panels[1].width(), _pv_w.panels[4].width())
+check(_w_switch == _w_start,
+      f"主界面布局: 启动状态与8相机切回6相机后的左栏宽度一致（{_w_start} vs {_w_switch}）")
+_pv_w.hide()
+_pv_w.deleteLater()
 app.processEvents()
 
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============
