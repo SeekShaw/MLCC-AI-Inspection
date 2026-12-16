@@ -5219,8 +5219,8 @@ from user_manager import (
     PERMISSION_MODULE as _PMOD, permission_rows as _prows,
     NAV_PERMISSION_KEY as _NPK, DEFAULT_CATEGORY_PERMISSIONS as _PDEF,
 )
-check(len(_PGRP) == 12 and len(_PP) == 58,
-      f"权限细化: 12 个模块 / 58 项功能（实际 {len(_PGRP)} / {len(_PP)}）")
+check(len(_PGRP) == 12 and len(_PP) == 70,
+      f"权限细化: 12 个模块 / 70 项功能（实际 {len(_PGRP)} / {len(_PP)}）")
 check(_PP.get("reject_debug") == "剔除位置调试"
       and _PMOD["reject_debug"] == "检测与分选",
       "权限细化: 新增「剔除位置调试」可配置权限项")
@@ -7983,6 +7983,56 @@ check("**dlg.image_config_snapshot()" in _src_npd_app
       and _src_npd_mgr.count("**dlg.image_config_snapshot()") == 1
       and '"camera_image_config": src.get("camera_image_config"' in _src_npd_mgr,
       "新建产品: 新建/编辑/拷贝产品均保存相机图片配置与四项数值")
+
+# ============ 2026-12-11：产品管理双表格页 + 12 项细分权限 ============
+from product_manager_dialog import PRODUCT_PAGE_PERMISSIONS as _PPP2
+_src_pmd2 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/product_manager_dialog.py", encoding="utf-8").read()
+check("QTabWidget" in _src_pmd2
+      and 'self.tabs.addTab(self.master_table, "母版")' in _src_pmd2
+      and 'self.tabs.addTab(self.copy_table, "复制")' in _src_pmd2,
+      "产品管理: 页面拆成「母版」「复制」两个 table 页")
+check(all(_PP[f"product_{scope}_{action}"] for scope in ("master", "copy")
+          for action in ("edit", "copy", "switch", "delete", "import", "export")),
+      "产品权限: 母版/复制 × 编辑/复制/切换/删除/导入/导出 共 12 项")
+check(all(_PDEF[_c][k] == _PDEF[_c]["manage_product"]
+          for _c in _PCATS for k in _PPP2["master"].values()),
+      "产品权限: 各角色默认继承原「管理产品」授权范围")
+_dlg_pages = ProductManagerDialog(_make_template_products(), None)
+check(_dlg_pages.tabs.count() == 2
+      and _dlg_pages.tabs.tabText(0) == "母版" and _dlg_pages.tabs.tabText(1) == "复制"
+      and _dlg_pages.master_table.rowCount() == 2
+      and _dlg_pages.copy_table.rowCount() == 0,
+      f"产品管理: 默认两个母版在母版页、复制页为空"
+      f"（{_dlg_pages.master_table.rowCount()} / {_dlg_pages.copy_table.rowCount()}）")
+_dlg_pages.tabs.setCurrentIndex(0)
+_dlg_pages._on_copy()
+check(_dlg_pages.copy_table.rowCount() == 1
+      and bool(_dlg_pages.products[-1].get("is_copy", False))
+      and not _dlg_pages.products[-1].get("is_template", False)
+      and _dlg_pages.tabs.currentIndex() == 1,
+      "产品管理: 复制品带 is_copy 并自动显示在「复制」页")
+# 按钮按当前页 + 动作权限动态启停
+class _PagePermOwner:
+    def _can(self, key):
+        return key in {"product_master_edit", "product_copy_delete"}
+_dlg_perm = ProductManagerDialog(_make_template_products(), None)
+_dlg_perm._permission_check = _PagePermOwner()._can
+_dlg_perm.tabs.setCurrentIndex(0)
+_dlg_perm._apply_action_permissions()
+check(_dlg_perm._btn_edit.isEnabled()
+      and not _dlg_perm._btn_copy.isEnabled()
+      and not _dlg_perm._btn_delete.isEnabled(),
+      "产品权限: 母版页仅开放已授权动作")
+_dlg_perm.tabs.setCurrentIndex(1)
+_dlg_perm._apply_action_permissions()
+check(not _dlg_perm._btn_edit.isEnabled()
+      and _dlg_perm._btn_delete.isEnabled(),
+      "产品权限: 切到复制页后按复制页权限重新启用/禁用按钮")
+_src_app_npd2 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/app.py", encoding="utf-8").read()
+check('"is_template": True' in _src_app_npd2,
+      "产品管理: 新建产品显式标记进母版页")
+_dlg_pages.deleteLater()
+_dlg_perm.deleteLater()
 
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============
 check(all((open(_p, "rb").read() if os.path.exists(_p) else None) == _o

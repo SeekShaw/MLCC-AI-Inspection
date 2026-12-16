@@ -2155,6 +2155,8 @@ class MainWindow(QMainWindow):
                 "product_thickness_spec_upper": dlg.product_thickness_spec_upper,
                 "camera_configs": list(dlg.camera_configs),
                 **dlg.image_config_snapshot(),
+                # 2026-12-11：新建产品进入产品管理「母版」页（复制品带 is_copy）
+                "is_template": True,
             }
             self.products.append(product)
             self._switch_product(product)

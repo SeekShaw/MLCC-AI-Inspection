@@ -40,6 +40,19 @@ PERMISSION_GROUPS = [
     ("产品管理", [
         ("create_product", "新建产品"),
         ("manage_product", "管理产品"),
+        # 2026-12-11 需求：产品管理按「母版 / 复制」两页 + 六个动作细分权限
+        ("product_master_edit", "母版-编辑产品"),
+        ("product_master_copy", "母版-复制产品"),
+        ("product_master_switch", "母版-切换产品"),
+        ("product_master_delete", "母版-删除产品"),
+        ("product_master_import", "母版-导入产品"),
+        ("product_master_export", "母版-导出产品"),
+        ("product_copy_edit", "复制-编辑产品"),
+        ("product_copy_copy", "复制-复制产品"),
+        ("product_copy_switch", "复制-切换产品"),
+        ("product_copy_delete", "复制-删除产品"),
+        ("product_copy_import", "复制-导入产品"),
+        ("product_copy_export", "复制-导出产品"),
     ]),
     ("相机与图像", [
         ("camera_debug", "相机调试（页面入口）"),
@@ -219,6 +232,14 @@ _DEFAULT_GRANTS["设备工程师"] = (
 # 细分权限默认继承「拆分前所绑定的原权限项」，保证权限细化后各角色的
 # 界面可见性与原版一致；用户可在权限配置中再单独收紧 / 放开每一项。
 _CHILD_GRANTS = {
+    # 产品管理细分权限：拆分前只要能打开「管理产品」即可使用全部动作，
+    # 默认沿用该授权范围（可由权限配置单独收紧某一页的某个动作）。
+    "manage_product": {
+        "product_master_edit", "product_master_copy", "product_master_switch",
+        "product_master_delete", "product_master_import", "product_master_export",
+        "product_copy_edit", "product_copy_copy", "product_copy_switch",
+        "product_copy_delete", "product_copy_import", "product_copy_export",
+    },
     "alarm_settings": {
         "alarm_bin_full", "alarm_valve_life", "alarm_speed_yield",
         "alarm_other", "alarm_scheme",

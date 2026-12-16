@@ -13,7 +13,7 @@ from uuid import uuid4
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
     QTableWidget, QTableWidgetItem, QFrame, QMessageBox,
-    QAbstractItemView, QSizePolicy, QHeaderView,
+    QAbstractItemView, QSizePolicy, QHeaderView, QTabWidget,
 )
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt
@@ -50,6 +50,28 @@ def _now_str() -> str:
     return datetime.now().strftime("%Y%m%d %H:%M:%S")
 
 
+# 2026-12-11 需求：产品管理按「母版 / 复制」两页，每页六个动作独立授权。
+# 母版页：新建产品进入该页；复制页：由「拷贝产品」产生、带 is_copy 标记的产品进入该页。
+PRODUCT_PAGE_PERMISSIONS = {
+    "master": {
+        "edit": "product_master_edit",
+        "copy": "product_master_copy",
+        "switch": "product_master_switch",
+        "delete": "product_master_delete",
+        "import": "product_master_import",
+        "export": "product_master_export",
+    },
+    "copy": {
+        "edit": "product_copy_edit",
+        "copy": "product_copy_copy",
+        "switch": "product_copy_switch",
+        "delete": "product_copy_delete",
+        "import": "product_copy_import",
+        "export": "product_copy_export",
+    },
+}
+
+
 def _make_default_product() -> dict:
     """生成与界面初始状态一致的默认产品。"""
     return {
@@ -64,6 +86,8 @@ def _make_default_product() -> dict:
         "custom_voltage_display": "",
         "custom_material_display": "",
         "camera_configs": list(NewProductDialog.CAMERA_DEFAULTS),
+        # 2026-12-11：新建产品进「母版」页（不带 is_copy 标记）
+        "is_template": True,
     }
 
 
@@ -82,6 +106,9 @@ def _make_template_product(product_type: str, product_model: str) -> dict:
         "custom_material_display": "",
         "camera_configs": list(NewProductDialog.CAMERA_DEFAULTS),
         "is_template": True,
+        # 内置种子母版（电容0402 / 电阻0603）始终不可删除；
+        # 新建产品也进母版页，但可删除（由「母版-删除产品」权限控制）
+        "builtin_template": True,
     }
 
 
@@ -114,6 +141,13 @@ def load_products() -> list[dict]:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, list):
+                # 2026-12-11 迁移：旧配方里的非母版产品（可删除）归入「复制」页；
+                # 新版本新建产品显式带 is_template=True，复制品显式带 is_copy=True。
+                for p in data:
+                    if not isinstance(p, dict):
+                        continue
+                    if p.get("is_copy") is None and not p.get("is_template", False):
+                        p["is_copy"] = True
                 return data
         except Exception:
             # 损坏则回退到母版种子
@@ -143,55 +177,34 @@ class ProductManagerDialog(QDialog):
         self.setStyleSheet(f"QDialog {{ background-color: {COLORS['bg_dark']}; }}")
 
         self.products = products
+        # 2026-12-11：页面权限检查回调（由主窗口注入；无父窗口时全部放开，
+        # 兼容独立使用 / 单元测试）
+        self._permission_check = getattr(parent, "_can", None) if parent is not None else None
         self._build_ui()
         self._refresh_table()
-        if self.products:
+        if self._visible_products():
             self.table.selectRow(0)
+        self._apply_action_permissions()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        # 产品表格：使用真实表头（bg_panel 底、列宽按内容自适应，文字完整显示不被遮挡）
-        # 页面内不显示标题行（需求：删除顶部「产品管理」四字）
-        headers = ["创建时间", "产品类型", "封装规格",
-                   "产品类型（自定义）", "封装规格（自定义）", "产品描述",
-                   "容值", "电压", "材料"]
-        self.table = QTableWidget()
-        self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setStyleSheet(
-            f"QTableWidget {{ background-color: {COLORS['bg_card']}; "
-            f"border: 1px solid {COLORS['border']}; "
-            f"gridline-color: {COLORS['border']}; color: {COLORS['text_primary']}; "
-            f"font-size: 12px; }}"
-            f"QTableWidget::item {{ padding: 5px 6px; "
-            f"border-bottom: 1px solid {COLORS['border']}; }}"
-            f"QTableWidget::item:selected {{ background-color: {COLORS['accent_orange']}; "
-            f"color: white; }}"
-        )
-        # 页面内不出现滚动条（需求），列宽按内容自适应保证文字完整显示
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        h = self.table.horizontalHeader()
-        h.setVisible(True)
-        h.setStyleSheet(
-            f"QHeaderView::section {{ background-color: {COLORS['bg_panel']}; "
-            f"color: {COLORS['text_primary']}; "
-            f"border: 1px solid {COLORS['border']}; "
-            f"padding: 6px 8px; font-size: 12px; font-weight: bold; }}"
-        )
-        h.setFont(_yahei(12, True))
-        h.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
-        # 列宽按内容自适应（含表头文字），超出可视范围出现横向滚动条，文字不被截断
-        h.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        root.addWidget(self.table, 1)
+        # 2026-12-11：产品内容按「母版 / 复制」拆成两个独立 table 页
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            f"QTabWidget::pane {{ border: none; background: transparent; }}"
+            f"QTabBar::tab {{ background: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_secondary']}; padding: 7px 18px; font-size: 12px; }}"
+            f"QTabBar::tab:selected {{ background: {COLORS['bg_card']}; "
+            f"color: {COLORS['text_primary']}; }}")
+        self.master_table = self._make_table()
+        self.copy_table = self._make_table()
+        self.tabs.addTab(self.master_table, "母版")
+        self.tabs.addTab(self.copy_table, "复制")
+        self.tabs.currentChanged.connect(self._on_page_changed)
+        root.addWidget(self.tabs, 1)
 
         # 底部按钮
         footer = QFrame()
@@ -220,18 +233,125 @@ class ProductManagerDialog(QDialog):
             )
             btn.clicked.connect(slot)
             fl.addWidget(btn)
-            if txt == "删除产品":
-                self._btn_delete = btn
-            elif txt == "切换产品":
-                # 新手引导需要按名称框选并触发「切换产品」（2026-12-10 需求）
-                self._btn_switch = btn
+            _action_attr = {
+                "编辑产品": "_btn_edit", "切换产品": "_btn_switch",
+                "拷贝产品": "_btn_copy", "删除产品": "_btn_delete",
+                "导入产品": "_btn_import", "导出产品": "_btn_export",
+            }[txt]
+            setattr(self, _action_attr, btn)
         root.addWidget(footer)
-        # 选中行变化时：母版产品不可删除 → 禁用「删除产品」按钮
-        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        # 选中行变化时按当前页权限与内置母版规则刷新按钮状态
+        for _tbl in (self.master_table, self.copy_table):
+            _tbl.itemSelectionChanged.connect(self._on_selection_changed)
+
+    @property
+    def table(self):
+        """当前可见表格（兼容原有 `dlg.table` 用法：新手引导 / 既有测试）。"""
+        return self.tabs.currentWidget() if hasattr(self, "tabs") else self.master_table
+
+    def _make_table(self):
+        """构造一个产品表格（母版页 / 复制页共用同一套样式与列定义）。"""
+        headers = ["创建时间", "产品类型", "封装规格",
+                   "产品类型（自定义）", "封装规格（自定义）", "产品描述",
+                   "容值", "电压", "材料"]
+        tbl = QTableWidget()
+        tbl.setColumnCount(len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setStyleSheet(
+            f"QTableWidget {{ background-color: {COLORS['bg_card']}; "
+            f"border: 1px solid {COLORS['border']}; "
+            f"gridline-color: {COLORS['border']}; color: {COLORS['text_primary']}; "
+            f"font-size: 12px; }}"
+            f"QTableWidget::item {{ padding: 5px 6px; "
+            f"border-bottom: 1px solid {COLORS['border']}; }}"
+            f"QTableWidget::item:selected {{ background-color: {COLORS['accent_orange']}; "
+            f"color: white; }}"
+        )
+        tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tbl.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        h = tbl.horizontalHeader()
+        h.setVisible(True)
+        h.setStyleSheet(
+            f"QHeaderView::section {{ background-color: {COLORS['bg_panel']}; "
+            f"color: {COLORS['text_primary']}; "
+            f"border: 1px solid {COLORS['border']}; "
+            f"padding: 6px 8px; font-size: 12px; font-weight: bold; }}"
+        )
+        h.setFont(_yahei(12, True))
+        h.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        h.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        tbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        return tbl
+
+    def _page_key(self):
+        """当前表格页：master（母版）/ copy（复制）。"""
+        return "copy" if getattr(self, "tabs", None) and self.tabs.currentIndex() == 1 else "master"
+
+    def _visible_products(self):
+        """当前页显示的产品（复制品带 is_copy；其余全部归母版页）。"""
+        is_copy = self._page_key() == "copy"
+        return [p for p in self.products if bool(p.get("is_copy", False)) == is_copy]
+
+    def _selected_product(self):
+        """当前页选中行对应的产品字典（非当前页可见列表的绝对下标）。"""
+        row = self._selected_row()
+        visible = self._visible_products()
+        if 0 <= row < len(visible):
+            return visible[row]
+        return None
+
+    def _on_page_changed(self, _index):
+        self._refresh_table()
+        if self._visible_products():
+            self.table.selectRow(0)
+        self._apply_action_permissions()
+
+    def _can_action(self, action):
+        """按当前页 + 动作检查细分权限（无父窗口 / 未注入检查器时全部放开）。"""
+        key = PRODUCT_PAGE_PERMISSIONS[self._page_key()][action]
+        if callable(self._permission_check):
+            try:
+                return bool(self._permission_check(key))
+            except Exception:
+                return False
+        return True
+
+    def _apply_action_permissions(self):
+        """刷新六个动作按钮：当前页权限 + 内置母版不可删除。"""
+        mapping = {
+            "edit": "_btn_edit", "switch": "_btn_switch", "copy": "_btn_copy",
+            "delete": "_btn_delete", "import": "_btn_import", "export": "_btn_export",
+        }
+        for action, attr in mapping.items():
+            btn = getattr(self, attr, None)
+            if btn is None:
+                continue
+            enabled = self._can_action(action)
+            if action == "delete":
+                sel = self._selected_product()
+                if sel is not None and bool(sel.get("builtin_template", False)):
+                    enabled = False
+            btn.setEnabled(enabled)
 
     def _refresh_table(self):
-        self.table.setRowCount(len(self.products))
-        for r, p in enumerate(self.products):
+        for tbl, is_copy in ((self.master_table, False), (self.copy_table, True)):
+            self._fill_table(tbl, [p for p in self.products
+                                   if bool(p.get("is_copy", False)) == is_copy])
+        # 列宽按当前页内容自适应（含表头文字），保证列头与内容都完整显示
+        tbl = self.table
+        tbl.resizeColumnsToContents()
+        tbl.resizeRowsToContents()
+        needed = tbl.horizontalHeader().length() + 40  # 边距(32)+边框(2)+余量
+        new_w = min(max(self.width(), needed), 1200)
+        self.setFixedSize(new_w, self.height())
+
+    def _fill_table(self, tbl, products):
+        tbl.setRowCount(len(products))
+        for r, p in enumerate(products):
             # 数值与单位分开存储，表格展示合并后的值（兼容旧配方里的完整字符串）
             cap = p.get("custom_capacitance_display", "")
             cap_unit = p.get("custom_capacitance_unit", "uF") or "uF"
@@ -254,34 +374,23 @@ class ProductManagerDialog(QDialog):
                 item = QTableWidgetItem(str(val))
                 item.setFont(_yahei(12))
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self.table.setItem(r, c, item)
-        # 列宽按内容自适应（含表头文字），保证列头与内容都完整显示；
-        # 滚动条已关闭，对话框按内容总宽自适应加宽，确保文字完整且无横向滚动条
-        self.table.resizeColumnsToContents()
-        self.table.resizeRowsToContents()
-        needed = self.table.horizontalHeader().length() + 40  # 边距(32)+边框(2)+余量
-        new_w = min(max(self.width(), needed), 1200)
-        self.setFixedSize(new_w, self.height())
+                tbl.setItem(r, c, item)
 
     def _selected_row(self) -> int:
         sel = self.table.selectedIndexes()
         return sel[0].row() if sel else -1
 
     def _on_selection_changed(self):
-        """选中行变化：母版产品（不可删除）选中时禁用「删除产品」按钮，否则启用。"""
-        row = self._selected_row()
-        is_template = False
-        if row >= 0 and row < len(self.products):
-            is_template = bool(self.products[row].get("is_template", False))
-        if getattr(self, "_btn_delete", None) is not None:
-            self._btn_delete.setEnabled(not is_template)
+        """选中行变化：按当前页权限刷新按钮，内置母版始终不可删除。"""
+        self._apply_action_permissions()
 
     def _on_edit(self):
-        row = self._selected_row()
-        if row < 0:
+        if not self._can_action("edit"):
+            return
+        product = self._selected_product()
+        if product is None:
             QMessageBox.information(self, "提示", "请先选择要编辑的产品。")
             return
-        product = self.products[row]
         dlg = NewProductDialog(self, edit_product=product)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             product.update({
@@ -314,25 +423,38 @@ class ProductManagerDialog(QDialog):
                 **dlg.image_config_snapshot(),
             })
             self._refresh_table()
-            self.table.selectRow(row)
+            self._select_product(product)
+
+    def _select_product(self, product):
+        """刷新表格后按产品对象重新定位选中行（跨页时自动切到对应页）。"""
+        if product is None:
+            return
+        self.tabs.setCurrentIndex(1 if bool(product.get("is_copy", False)) else 0)
+        _visible = self._visible_products()
+        for _r, _p in enumerate(_visible):
+            if _p is product:
+                self.table.selectRow(_r)
+                return
 
     def _on_switch(self):
-        row = self._selected_row()
-        if row < 0:
+        if not self._can_action("switch"):
+            return
+        product = self._selected_product()
+        if product is None:
             QMessageBox.information(self, "提示", "请先选择要切换的产品。")
             return
-        product = self.products[row]
         parent = self.parent()
         if parent is not None and hasattr(parent, "_switch_product"):
             parent._switch_product(product)
         self.accept()
 
     def _on_copy(self):
-        row = self._selected_row()
-        if row < 0:
+        if not self._can_action("copy"):
+            return
+        src = self._selected_product()
+        if src is None:
             QMessageBox.information(self, "提示", "请先选择要拷贝的产品。")
             return
-        src = self.products[row]
         new_product = {
             "id": str(uuid4()),
             "created_at": _now_str(),
@@ -367,19 +489,23 @@ class ProductManagerDialog(QDialog):
             "image_height": src.get("image_height", NewProductDialog.IMAGE_CONFIG_DETAILS[NewProductDialog.DEFAULT_IMAGE_CONFIG][1]),
             "offset_x": src.get("offset_x", 0),
             "offset_y": src.get("offset_y", 0),
+            # 2026-12-11：复制品带 is_copy 标记，进入产品管理「复制」页
+            "is_copy": True,
+            "is_template": False,
         }
         self.products.append(new_product)
         self._refresh_table()
-        self.table.selectRow(len(self.products) - 1)
+        self._select_product(new_product)
 
     def _on_delete(self):
-        row = self._selected_row()
-        if row < 0:
+        if not self._can_action("delete"):
+            return
+        product = self._selected_product()
+        if product is None:
             QMessageBox.information(self, "提示", "请先选择要删除的产品。")
             return
-        product = self.products[row]
-        if product.get("is_template", False):
-            QMessageBox.information(self, "提示", "母版产品不可删除。\n可通过「拷贝产品」复制母版后，再修改封装规格等内容。")
+        if product.get("builtin_template", False):
+            QMessageBox.information(self, "提示", "内置母版产品不可删除。\n可通过「拷贝产品」复制母版后，再修改封装规格等内容。")
             return
         reply = QMessageBox.question(
             self, "确认删除",
@@ -388,13 +514,19 @@ class ProductManagerDialog(QDialog):
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            del self.products[row]
+            self.products.remove(product)
             self._refresh_table()
-            if self.products:
-                self.table.selectRow(min(row, len(self.products) - 1))
+            visible = self._visible_products()
+            if visible:
+                self.table.selectRow(0)
+            self._apply_action_permissions()
 
     def _on_import(self):
+        if not self._can_action("import"):
+            return
         QMessageBox.information(self, "提示", "导入产品功能开发中。")
 
     def _on_export(self):
+        if not self._can_action("export"):
+            return
         QMessageBox.information(self, "提示", "导出产品功能开发中。")
