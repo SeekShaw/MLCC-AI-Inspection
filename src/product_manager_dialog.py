@@ -321,7 +321,10 @@ class ProductManagerDialog(QDialog):
         return True
 
     def _apply_action_permissions(self):
-        """刷新六个动作按钮：当前页权限 + 内置母版不可删除。"""
+        """刷新六个动作按钮：按钮始终可点击，无权限动作在点击时弹窗提示。
+
+        仅保留「内置母版不可删除」的选中态禁用保护（产品保护规则，非权限问题）。
+        """
         mapping = {
             "edit": "_btn_edit", "switch": "_btn_switch", "copy": "_btn_copy",
             "delete": "_btn_delete", "import": "_btn_import", "export": "_btn_export",
@@ -330,12 +333,16 @@ class ProductManagerDialog(QDialog):
             btn = getattr(self, attr, None)
             if btn is None:
                 continue
-            enabled = self._can_action(action)
+            enabled = True
             if action == "delete":
                 sel = self._selected_product()
                 if sel is not None and bool(sel.get("builtin_template", False)):
                     enabled = False
             btn.setEnabled(enabled)
+
+    def _deny_no_permission(self):
+        """无操作权限时统一弹窗提示。"""
+        QMessageBox.warning(self, "无操作权限", "当前用户没有执行该操作的权限。")
 
     def _refresh_table(self):
         for tbl, is_copy in ((self.master_table, False), (self.copy_table, True)):
@@ -386,6 +393,7 @@ class ProductManagerDialog(QDialog):
 
     def _on_edit(self):
         if not self._can_action("edit"):
+            self._deny_no_permission()
             return
         product = self._selected_product()
         if product is None:
@@ -438,6 +446,7 @@ class ProductManagerDialog(QDialog):
 
     def _on_switch(self):
         if not self._can_action("switch"):
+            self._deny_no_permission()
             return
         product = self._selected_product()
         if product is None:
@@ -450,6 +459,7 @@ class ProductManagerDialog(QDialog):
 
     def _on_copy(self):
         if not self._can_action("copy"):
+            self._deny_no_permission()
             return
         src = self._selected_product()
         if src is None:
@@ -499,6 +509,7 @@ class ProductManagerDialog(QDialog):
 
     def _on_delete(self):
         if not self._can_action("delete"):
+            self._deny_no_permission()
             return
         product = self._selected_product()
         if product is None:
@@ -523,10 +534,12 @@ class ProductManagerDialog(QDialog):
 
     def _on_import(self):
         if not self._can_action("import"):
+            self._deny_no_permission()
             return
         QMessageBox.information(self, "提示", "导入产品功能开发中。")
 
     def _on_export(self):
         if not self._can_action("export"):
+            self._deny_no_permission()
             return
         QMessageBox.information(self, "提示", "导出产品功能开发中。")

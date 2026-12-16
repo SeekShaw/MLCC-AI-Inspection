@@ -8011,7 +8011,7 @@ check(_dlg_pages.copy_table.rowCount() == 1
       and not _dlg_pages.products[-1].get("is_template", False)
       and _dlg_pages.tabs.currentIndex() == 1,
       "产品管理: 复制品带 is_copy 并自动显示在「复制」页")
-# 按钮按当前页 + 动作权限动态启停
+# 按钮始终可点击；无权限动作在点击时弹窗提示「无操作权限」（2026-12-16）
 class _PagePermOwner:
     def _can(self, key):
         return key in {"product_master_edit", "product_copy_delete"}
@@ -8019,15 +8019,52 @@ _dlg_perm = ProductManagerDialog(_make_template_products(), None)
 _dlg_perm._permission_check = _PagePermOwner()._can
 _dlg_perm.tabs.setCurrentIndex(0)
 _dlg_perm._apply_action_permissions()
-check(_dlg_perm._btn_edit.isEnabled()
-      and not _dlg_perm._btn_copy.isEnabled()
+check(all(getattr(_dlg_perm, f"_btn_{_a}").isEnabled()
+          for _a in ("edit", "switch", "copy", "import", "export"))
       and not _dlg_perm._btn_delete.isEnabled(),
-      "产品权限: 母版页仅开放已授权动作")
+      "产品权限: 动作按钮不再按权限禁用（母版页删除按钮仅因选中内置母版而禁用）")
 _dlg_perm.tabs.setCurrentIndex(1)
 _dlg_perm._apply_action_permissions()
-check(not _dlg_perm._btn_edit.isEnabled()
-      and _dlg_perm._btn_delete.isEnabled(),
-      "产品权限: 切到复制页后按复制页权限重新启用/禁用按钮")
+check(all(getattr(_dlg_perm, f"_btn_{_a}").isEnabled()
+          for _a in ("edit", "switch", "copy", "delete", "import", "export")),
+      "产品权限: 切到复制页后按钮仍全部可点击")
+import product_manager_dialog as _pmd_mod
+class _FakeMsgBox:
+    _texts = []
+    @staticmethod
+    def information(parent, title, text, *a, **k):
+        _FakeMsgBox._texts.append(str(text))
+        return None
+    @staticmethod
+    def warning(parent, title, text, *a, **k):
+        _FakeMsgBox._texts.append(str(text))
+        return None
+    @staticmethod
+    def question(parent, title, text, *a, **k):
+        _FakeMsgBox._texts.append(str(text))
+        return _pmd_mod.QMessageBox.StandardButton.No
+_real_box = _pmd_mod.QMessageBox
+_pmd_mod.QMessageBox = _FakeMsgBox
+try:
+    _dlg_perm.tabs.setCurrentIndex(0)
+    _n_before = len(_dlg_perm.products)
+    _dlg_perm._on_copy()
+    check(_FakeMsgBox._texts[-1:] == ["当前用户没有执行该操作的权限。"]
+          and len(_dlg_perm.products) == _n_before,
+          "产品权限: 母版页无权限点击「拷贝产品」弹窗提示无操作权限且不执行")
+    _dlg_perm.tabs.setCurrentIndex(1)
+    _dlg_perm._on_edit()
+    check(_FakeMsgBox._texts[-1:] == ["当前用户没有执行该操作的权限。"],
+          "产品权限: 复制页无权限点击「编辑产品」弹窗提示无操作权限")
+    _dlg_perm.tabs.setCurrentIndex(0)
+    _first = _dlg_perm.products[0]
+    _dlg_perm.table.selectRow(0)
+    _dlg_perm._on_delete()
+    check(_FakeMsgBox._texts[-1:] == ["当前用户没有执行该操作的权限。"]
+          and _first in _dlg_perm.products,
+          "产品权限: 母版页无权限点击「删除产品」弹窗提示无操作权限且不删除")
+finally:
+    _pmd_mod.QMessageBox = _real_box
 _src_app_npd2 = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/app.py", encoding="utf-8").read()
 check('"is_template": True' in _src_app_npd2,
       "产品管理: 新建产品显式标记进母版页")
