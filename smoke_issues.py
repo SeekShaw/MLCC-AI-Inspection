@@ -7924,6 +7924,66 @@ _pv_w.hide()
 _pv_w.deleteLater()
 app.processEvents()
 
+# ============ 2026-12-11 需求：新建产品第3步「相机图片设置」============
+_npd_img = _NPD(None)
+check(len(_NPD.STEP_TITLES) == 3
+      and _NPD.STEP_TITLES[2] == "第三步：相机图片设置"
+      and _npd_img.stack.count() == 3,
+      f"新建产品: 三步向导含「第三步：相机图片设置」（实际 {_NPD.STEP_TITLES}）")
+check([_npd_img.image_config_combo.itemText(i)
+       for i in range(_npd_img.image_config_combo.count())] == ["配置1", "配置2", "配置3"],
+      "新建产品: 相机图片配置下拉含配置1/配置2/配置3")
+check(_npd_img.image_config == "配置1"
+      and (_npd_img.image_width, _npd_img.image_height,
+           _npd_img.offset_x, _npd_img.offset_y) == (400, 300, 0, 0),
+      "新建产品: 相机图片配置默认配置1，对应 400×300 / offsetX=0 / offsetY=0")
+for _cfg, _vals in (("配置1", (400, 300, 0, 0)), ("配置2", (480, 320, 0, 0)),
+                    ("配置3", (360, 260, 0, 0))):
+    _npd_img.image_config_combo.setCurrentText(_cfg)
+    app.processEvents()
+    _shown = tuple(_npd_img._image_value_labels[k].text() for k in
+                   ("image_width", "image_height", "offset_x", "offset_y"))
+    check(tuple(map(str, _vals)) == _shown and _npd_img.image_config == _cfg,
+          f"新建产品: 选择{_cfg}只读显示图像宽度/高度/offsetX/offsetY（实际 {_shown}）")
+check(_npd_img.image_config_snapshot() == {
+    "camera_image_config": "配置3", "image_width": 360,
+    "image_height": 260, "offset_x": 0, "offset_y": 0},
+    "新建产品: 相机图片设置快照可用于保存产品配置")
+# 步骤导航：第1步→第2步→第3步，再逐级返回
+_npd_nav = _NPD(None)
+check(_npd_nav._step == 0 and _npd_nav.step_title.text() == _NPD.STEP_TITLES[0]
+      and _npd_nav.back_btn.isHidden(),
+      "新建产品: 初始停在第一步且上一步按钮隐藏")
+_npd_nav._on_action()
+check(_npd_nav._step == 1 and _npd_nav.step_title.text() == _NPD.STEP_TITLES[1]
+      and not _npd_nav.back_btn.isHidden(),
+      "新建产品: 第一次下一步进入第二步检测设置")
+_npd_nav._on_action()
+check(_npd_nav._step == 2 and _npd_nav.step_title.text() == _NPD.STEP_TITLES[2]
+      and "完成产品新建" in _npd_nav.action_btn.text(),
+      "新建产品: 第二次下一步进入第三步相机图片设置，按钮变为完成新建")
+_npd_nav._on_back()
+_npd_nav._on_back()
+check(_npd_nav._step == 0 and _npd_nav.back_btn.isHidden(),
+      "新建产品: 连续两次上一步回到第一步")
+# 编辑产品时回填已保存的相机图片配置（只读展示）
+_npd_edit = _NPD(None, edit_product={
+    "product_type": "电容", "product_model": "0402", "camera_configs": [],
+    "camera_image_config": "配置2", "image_width": 480,
+    "image_height": 320, "offset_x": 11, "offset_y": 22})
+check(_npd_edit.image_config == "配置2"
+      and _npd_edit.image_config_combo.currentText() == "配置2"
+      and _npd_edit.image_width == 480 and _npd_edit.image_height == 320
+      and _npd_edit.offset_x == 11 and _npd_edit.offset_y == 22,
+      "新建产品: 编辑产品时回填已保存的相机图片配置与四项数值")
+# 新建/编辑/拷贝三条保存链路都带上相机图片配置字段
+_src_npd_app = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/app.py", encoding="utf-8").read()
+_src_npd_mgr = open("C:/Users/Lenovo/WorkBuddy/Teruo/src/product_manager_dialog.py", encoding="utf-8").read()
+check("**dlg.image_config_snapshot()" in _src_npd_app
+      and _src_npd_mgr.count("**dlg.image_config_snapshot()") == 1
+      and '"camera_image_config": src.get("camera_image_config"' in _src_npd_mgr,
+      "新建产品: 新建/编辑/拷贝产品均保存相机图片配置与四项数值")
+
 # ============ 收尾：确认未污染 src/ 下的工程配置（写盘已重定向到临时目录） ============
 check(all((open(_p, "rb").read() if os.path.exists(_p) else None) == _o
           for _p, _o in _CFG_GUARD.items()),

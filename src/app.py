@@ -2154,6 +2154,7 @@ class MainWindow(QMainWindow):
                 "product_thickness_spec_lower": dlg.product_thickness_spec_lower,
                 "product_thickness_spec_upper": dlg.product_thickness_spec_upper,
                 "camera_configs": list(dlg.camera_configs),
+                **dlg.image_config_snapshot(),
             }
             self.products.append(product)
             self._switch_product(product)

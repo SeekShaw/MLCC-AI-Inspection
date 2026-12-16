@@ -477,7 +477,17 @@ class NewProductDialog(QDialog):
     DEFAULT_LOWER_TOL = "-0.05"
     DEFAULT_UPPER_TOL = "0.05"
 
-    STEP_TITLES = ["第一步：产品选择", "第二步：检测设置"]
+    # 2026-12-11 需求：第三步「相机图片设置」——选择配置后只读展示该配置的图像参数。
+    # 示例值：配置1/2/3 分别对应 400×300 / 480×320 / 360×260，offsetX/Y 均为 0。
+    IMAGE_CONFIGS = ("配置1", "配置2", "配置3")
+    IMAGE_CONFIG_DETAILS = {
+        "配置1": (400, 300, 0, 0),
+        "配置2": (480, 320, 0, 0),
+        "配置3": (360, 260, 0, 0),
+    }
+    DEFAULT_IMAGE_CONFIG = "配置1"
+
+    STEP_TITLES = ["第一步：产品选择", "第二步：检测设置", "第三步：相机图片设置"]
 
     @staticmethod
     def _strip_value_unit(text, units, default_unit=""):
@@ -522,7 +532,24 @@ class NewProductDialog(QDialog):
         for key, _label in self.DIMENSIONS:
             self._init_dimension(key, ep)
 
-        self.camera_configs = list(edit_product.get("camera_configs", self.CAMERA_DEFAULTS)) if self._is_edit else list(self.CAMERA_DEFAULTS)
+        if self._is_edit:
+            self.camera_configs = list(edit_product.get("camera_configs") or self.CAMERA_DEFAULTS)
+            # 旧配方可能只保存了部分相机配置；补齐后 6 路，避免构建检测设置页时越界
+            for _i in range(len(self.camera_configs), len(self.CAMERA_DEFAULTS)):
+                self.camera_configs.append(self.CAMERA_DEFAULTS[_i])
+            self.camera_configs = self.camera_configs[:len(self.CAMERA_DEFAULTS)]
+        else:
+            self.camera_configs = list(self.CAMERA_DEFAULTS)
+
+        # 第三步：相机图片设置（配置 + 四项只读详情），编辑产品时回填已保存的值
+        ep_img = edit_product if self._is_edit else {}
+        self.image_config = str(ep_img.get("camera_image_config") or self.DEFAULT_IMAGE_CONFIG)
+        if self.image_config not in self.IMAGE_CONFIGS:
+            self.image_config = self.DEFAULT_IMAGE_CONFIG
+        self.image_width = int(ep_img.get("image_width", 0) or 0)
+        self.image_height = int(ep_img.get("image_height", 0) or 0)
+        self.offset_x = int(ep_img.get("offset_x", 0) or 0)
+        self.offset_y = int(ep_img.get("offset_y", 0) or 0)
 
         # 步骤切换时会重新填充内容，保留 combo / 自定义输入框引用便于读取与联动
         self._product_combos = {}
@@ -537,9 +564,9 @@ class NewProductDialog(QDialog):
         # 以同步桥中的最新值为准（与检测列表保持一致）。
         if self._is_edit:
             self._apply_bridge_values()
-        # 高度按内容自适应：取两步页面所需高度较大者 + 边距，避免过大留白
-        content_h = max(self.stack.widget(0).sizeHint().height(),
-                        self.stack.widget(1).sizeHint().height())
+        # 高度按内容自适应：取三步页面所需高度较大者 + 边距，避免过大留白
+        content_h = max(self.stack.widget(i).sizeHint().height()
+                        for i in range(self.stack.count()))
         self.setFixedHeight(content_h + 136)   # 步骤标题/底部按钮/内外边距
         self._ui_ready = True
         self._apply_step()
@@ -853,6 +880,7 @@ class NewProductDialog(QDialog):
         self.stack.setStyleSheet("background-color: transparent;")
         self.stack.addWidget(self._build_select_page())
         self.stack.addWidget(self._build_camera_page())
+        self.stack.addWidget(self._build_image_page())
         card.layout.addWidget(self.stack, 1)
         root.addWidget(card, 1)
 
@@ -1145,6 +1173,100 @@ class NewProductDialog(QDialog):
         layout.addStretch()
         return page
 
+    def _build_image_page(self):
+        """第三步：相机图片设置——选择配置，只读显示该配置的四项图像参数。"""
+        page = QFrame()
+        page.setStyleSheet("background-color: transparent;")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 14, 20, 8)
+        layout.setSpacing(12)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        lbl = QLabel("相机图片配置：")
+        lbl.setFixedWidth(150)
+        lbl.setFont(_yahei(12))
+        lbl.setStyleSheet(f"color: {COLORS['accent_orange']};")
+        cb = QComboBox()
+        cb.addItems(self.IMAGE_CONFIGS)
+        cb.setFixedSize(250, 30)
+        cb.setFont(_yahei(12))
+        cb.setCurrentText(self.image_config)
+        cb.currentTextChanged.connect(self._on_image_config_changed)
+        row.addWidget(lbl)
+        row.addWidget(cb)
+        row.addStretch()
+        layout.addLayout(row)
+        self.image_config_combo = cb
+
+        # 详细信息：只读展示（图像宽度 / 图像高度 / offsetX / offsetY）
+        detail_card = Card()
+        detail_card.layout.setContentsMargins(16, 12, 16, 12)
+        detail_card.layout.setSpacing(8)
+        title = QLabel("配置信息（只读）")
+        title.setFont(_yahei(12, True))
+        title.setStyleSheet(f"color: {COLORS['accent_blue']};")
+        detail_card.layout.addWidget(title)
+        self._image_value_labels = {}
+        for attr, text in (("image_width", "图像宽度"),
+                           ("image_height", "图像高度"),
+                           ("offset_x", "offsetX"),
+                           ("offset_y", "offsetY")):
+            r = QHBoxLayout()
+            r.setSpacing(8)
+            k = QLabel(f"{text}：")
+            k.setFixedWidth(110)
+            k.setFont(_yahei(12))
+            k.setStyleSheet(f"color: {COLORS['text_secondary']};")
+            v = QLabel("")
+            v.setFont(_yahei(12, True))
+            v.setStyleSheet(f"color: {COLORS['text_primary']};")
+            r.addWidget(k)
+            r.addWidget(v)
+            r.addStretch()
+            detail_card.layout.addLayout(r)
+            self._image_value_labels[attr] = v
+        layout.addWidget(detail_card)
+        # 编辑产品时保留已保存的四项数值（可能与当前配置示例值不同）；新建时用配置默认值
+        self._apply_image_config(self.image_config, preserve_values=self._is_edit)
+        layout.addStretch()
+        return page
+
+    def _apply_image_config(self, name, preserve_values=False):
+        """按所选配置回填四项数值（只读展示 + 内部属性同步）。
+
+        ``preserve_values=True`` 时仅同步配置名、保留已读取的四项数值（编辑回填用）。
+        """
+        name = str(name or self.DEFAULT_IMAGE_CONFIG)
+        if name not in self.IMAGE_CONFIGS:
+            name = self.DEFAULT_IMAGE_CONFIG
+        w, h, ox, oy = self.IMAGE_CONFIG_DETAILS[name]
+        self.image_config = name
+        if preserve_values:
+            w, h, ox, oy = (self.image_width, self.image_height,
+                            self.offset_x, self.offset_y)
+        else:
+            self.image_width, self.image_height = int(w), int(h)
+            self.offset_x, self.offset_y = int(ox), int(oy)
+        for attr, val in (("image_width", w), ("image_height", h),
+                          ("offset_x", ox), ("offset_y", oy)):
+            lbl = self._image_value_labels.get(attr)
+            if lbl is not None:
+                lbl.setText(str(val))
+
+    def _on_image_config_changed(self, name):
+        self._apply_image_config(name)
+
+    def image_config_snapshot(self):
+        """返回当前相机图片设置，供新建/编辑产品保存。"""
+        return {
+            "camera_image_config": self.image_config,
+            "image_width": self.image_width,
+            "image_height": self.image_height,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+        }
+
     def _btn_primary_style(self):
         return (
             f"QPushButton {{ background-color: {COLORS['accent_orange']}; color: white; "
@@ -1167,22 +1289,21 @@ class NewProductDialog(QDialog):
     def _apply_step(self):
         self.step_title.setText(self.STEP_TITLES[self._step])
         self.stack.setCurrentIndex(self._step)
-        if self._step == 0:
+        if self._step < len(self.STEP_TITLES) - 1:
             self.action_btn.setText("▶    确认，并进行下一步")
-            self.back_btn.hide()
         else:
             done_text = "确认，完成产品编辑" if self._is_edit else "确认，完成产品新建"
             self.action_btn.setText(f"▶    {done_text}")
-            self.back_btn.show()
+        self.back_btn.setVisible(self._step > 0)
 
     def _on_action(self):
-        if self._step == 0:
-            self._step = 1
+        if self._step < len(self.STEP_TITLES) - 1:
+            self._step += 1
             self._apply_step()
         else:
             self.accept()
 
     def _on_back(self):
-        if self._step == 1:
-            self._step = 0
+        if self._step > 0:
+            self._step -= 1
             self._apply_step()

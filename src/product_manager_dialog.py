@@ -311,6 +311,7 @@ class ProductManagerDialog(QDialog):
                 "product_thickness_spec_lower": dlg.product_thickness_spec_lower,
                 "product_thickness_spec_upper": dlg.product_thickness_spec_upper,
                 "camera_configs": list(dlg.camera_configs),
+                **dlg.image_config_snapshot(),
             })
             self._refresh_table()
             self.table.selectRow(row)
@@ -361,6 +362,11 @@ class ProductManagerDialog(QDialog):
             "product_thickness_spec_lower": src.get("product_thickness_spec_lower", ""),
             "product_thickness_spec_upper": src.get("product_thickness_spec_upper", ""),
             "camera_configs": list(src.get("camera_configs", NewProductDialog.CAMERA_DEFAULTS)),
+            "camera_image_config": src.get("camera_image_config", NewProductDialog.DEFAULT_IMAGE_CONFIG),
+            "image_width": src.get("image_width", NewProductDialog.IMAGE_CONFIG_DETAILS[NewProductDialog.DEFAULT_IMAGE_CONFIG][0]),
+            "image_height": src.get("image_height", NewProductDialog.IMAGE_CONFIG_DETAILS[NewProductDialog.DEFAULT_IMAGE_CONFIG][1]),
+            "offset_x": src.get("offset_x", 0),
+            "offset_y": src.get("offset_y", 0),
         }
         self.products.append(new_product)
         self._refresh_table()
